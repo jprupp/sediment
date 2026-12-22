@@ -133,15 +133,20 @@ sortRecords layout records =
 -- address keys of its outputs (12 bytes at a place of each output that
 -- has one).
 --
+-- A field that does not lie inside its record raises an error.
+--
 -- One pass copies the fields into new pinned memory, which the kernel
 -- then sorts where it is: no value on the heap for a record, and no
 -- copy of the records whole, as 'sortRecords' would make.
 sortedFields :: Int -> Int -> Int -> (Int -> Bool) -> VS.Vector Word8 -> ByteString
-sortedFields recordSize offset size takes records =
-  BI.unsafeCreateUptoN (size * count) $ \out -> do
-    taken <- VS.unsafeWith records (\from -> copyFields from out 0 0)
-    sorted <- sortBuffer Layout {recordSize = size, keyOffset = 0, keySize = size} out (size * taken)
-    either (error . ("the sort of the fields of records: " <>) . show) (\() -> pure (size * taken)) sorted
+sortedFields recordSize offset size takes records
+  | recordSize < 1 || offset < 0 || size < 1 || offset + size > recordSize =
+      error $ "sortedFields: a field of " <> show size <> " bytes at " <> show offset <> " in records of " <> show recordSize <> " bytes"
+  | otherwise =
+      BI.unsafeCreateUptoN (size * count) $ \out -> do
+        taken <- VS.unsafeWith records (\from -> copyFields from out 0 0)
+        sorted <- sortBuffer Layout {recordSize = size, keyOffset = 0, keySize = size} out (size * taken)
+        either (error . ("the sort of the fields of records: " <>) . show) (\() -> pure (size * taken)) sorted
   where
     count = VS.length records `div` recordSize
     -- The count of fields copied, from the record at a position on

@@ -153,6 +153,10 @@ spec = do
         `shouldBe` hex "07060908"
     it "gives no bytes for no record" $
       sortedFields 3 1 2 (const True) VS.empty `shouldBe` ""
+    it "refuses a field that reaches past its record" $
+      evaluate (sortedFields 3 2 2 (const True) (VS.fromList [1, 2, 3, 4, 5, 6])) `shouldThrow` anyErrorCall
+    it "refuses a record of no bytes" $
+      evaluate (sortedFields 0 0 1 (const True) VS.empty) `shouldThrow` anyErrorCall
 
 -- | The records of these bytes, one after the other.
 split :: Layout -> ByteString -> [ByteString]
