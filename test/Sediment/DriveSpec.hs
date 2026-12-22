@@ -10,6 +10,7 @@ import Control.Exception (bracket, try)
 import Data.ByteString qualified as BS
 import Data.ByteString.Unsafe (unsafeUseAsCStringLen)
 import Data.Either (isLeft)
+import Data.List (isInfixOf)
 import Data.Word (Word8)
 import Foreign.Marshal.Alloc (free)
 import Foreign.Marshal.Array (allocaArray, peekArray)
@@ -63,10 +64,16 @@ spec = do
       withFolder $ \out -> do
         BS.writeFile (out </> "marker") "abc"
         readDecoded (Right . BS.length) (out </> "marker") `shouldReturn` Just 3
-    it "gives nothing for a file that the decoder refuses" $
+    it "throws, naming the file, for a file that the decoder refuses" $
       withFolder $ \out -> do
         BS.writeFile (out </> "marker") "abc"
-        readDecoded (const (Left "not a marker") :: BS.ByteString -> Either String Int) (out </> "marker") `shouldReturn` Nothing
+        failed <- try @IOError (readDecoded (const (Left "not a marker") :: BS.ByteString -> Either String Int) (out </> "marker"))
+        failed `shouldSatisfy` either (\e -> "marker does not decode: not a marker" `isInfixOf` show e) (const False)
+    it "throws a read error that is not a missing file" $
+      withFolder $ \out -> do
+        createDirectory (out </> "marker")
+        failed <- try @IOError (readDecoded (Right . BS.length) (out </> "marker"))
+        failed `shouldSatisfy` either (not . isDoesNotExistError) (const False)
     it "gives nothing for a file that is not there" $
       withFolder $ \out ->
         readDecoded (Right . BS.length) (out </> "marker") `shouldReturn` Nothing
@@ -86,6 +93,11 @@ spec = do
       withFolder $ \out -> do
         createFlat (out </> "flat") 5
         BS.readFile (out </> "flat") `shouldReturn` BS.replicate 5 0
+    it "removes the file that it made when it cannot give the room" $
+      withFolder $ \out -> do
+        failed <- try @IOError (createFlat (out </> "flat") (2 ^ (62 :: Int)))
+        failed `shouldSatisfy` isLeft
+        doesFileExist (out </> "flat") `shouldReturn` False
     it "does not write over a file that is there" $
       withFolder $ \out -> do
         BS.writeFile (out </> "flat") "there"

@@ -111,9 +111,9 @@ import GHC.Clock (getMonotonicTime)
 import System.Directory (doesFileExist, removeFile, renameFile)
 import System.FilePath (takeDirectory, (</>))
 import System.IO (Handle, IOMode (WriteMode), SeekMode (AbsoluteSeek), withBinaryFile)
-import System.IO.Error (isFullError)
+import System.IO.Error (isDoesNotExistError, isFullError)
 import System.Posix.Fcntl (Advice (AdviceWillNeed), fileAdvise, fileAllocate)
-import System.Posix.Files (FileStatus, fileSize, getFdStatus, getFileStatus, setFdSize, setFileMode)
+import System.Posix.Files (FileStatus, fileSize, getFdStatus, getFileStatus, removeLink, setFdSize, setFileMode)
 import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly, WriteOnly), closeFd, defaultFileFlags, fdReadBuf, fdSeek, fdWriteBuf, openFd)
 import System.Posix.IO qualified as Posix (OpenMode)
 import System.Posix.Internals (withFilePath)
@@ -199,13 +199,16 @@ removeDurably :: FilePath -> IO ()
 removeDurably path = doesFileExist path >>= \there -> when there (removeFile path >> syncFolder (takeDirectory path))
 
 -- | What a decoder gives for the bytes of a file, such as the marker
--- of a step: 'Nothing' when the file is not there, cannot be read, or
--- does not decode, which a marker of another version of the program
--- does not.
+-- of a step: 'Nothing' when the file is not there. Any other failure to
+-- read the file is thrown, and so is a decoder that refuses the bytes
+-- (a marker of another version of the program, or a damaged one), as an
+-- error that names the file and the reason.
 readDecoded :: (ByteString -> Either String a) -> FilePath -> IO (Maybe a)
-readDecoded decoder path = do
-  bytes <- try (BS.readFile path) :: IO (Either IOException ByteString)
-  pure (either (const Nothing) (either (const Nothing) Just . decoder) bytes)
+readDecoded decoder path =
+  try (BS.readFile path) >>= \case
+    Left failure | isDoesNotExistError failure -> pure Nothing
+    Left failure -> throwIO (failure :: IOException)
+    Right bytes -> either (\why -> ioError (userError (path <> " does not decode: " <> why))) (pure . Just) (decoder bytes)
 
 -- | The first file of a list that is not there with exactly its count
 -- of bytes, with what is wrong, or 'Nothing' when each one is: for a
@@ -232,7 +235,9 @@ sizesDiffer = \case
 createFlat :: FilePath -> Int -> IO ()
 createFlat path size =
   bracket (openFd path WriteOnly defaultFileFlags {creat = Just 0o644, exclusive = True}) closeFd $ \descriptor ->
-    when (size > 0) $ do
+    onException (reserve descriptor) (removeLink path)
+  where
+    reserve descriptor = when (size > 0) $ do
       reserved <- try (fileAllocate descriptor 0 (fromIntegral size))
       case reserved of
         Left failure | isFullError failure -> throwIO failure
