@@ -18,6 +18,7 @@ which serves the Bitcoin block chain from it. It knows nothing of Bitcoin.
 | `Sediment.Slots` | Slots of a fixed size filled once in place, and the undo list written before the fills, so that a cut write can be undone. |
 | `Sediment.HashIndex` | A hash index: a key gives the few payloads whose 2-byte fingerprints match in its bucket. The directory of the buckets stays in memory. |
 | `Sediment.Run` | A sorted run: fixed-size records in blocks of 4 kB, and the first key of each block in memory, so that a key takes one read. |
+| `Sediment.Key` | A key compared with the keys inside a string of records, eight bytes at a time. |
 | `Sediment.Packed` | Sorted records in memory: the recent layer. |
 | `Sediment.Fold` | The fold of the recent layer into the base, and the removal of files that no manifest names. |
 | `Sediment.Join` | Reads of the spans of keys across the base and the recent layer. |

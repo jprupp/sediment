@@ -48,6 +48,7 @@ library
       Sediment.Fold
       Sediment.HashIndex
       Sediment.Join
+      Sediment.Key
       Sediment.Manifest
       Sediment.Packed
       Sediment.Parallel
@@ -95,6 +96,7 @@ test-suite spec
       Sediment.FoldSpec
       Sediment.HashIndexSpec
       Sediment.Hex
+      Sediment.KeySpec
       Sediment.ManifestSpec
       Sediment.OpenedFiles
       Sediment.ParallelSpec

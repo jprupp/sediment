@@ -23,3 +23,5 @@ and this project adheres to the
   varying length (`Sediment.Vlq`).
 - `Sediment.HashIndex`: a hash index from a key to the few payloads whose
   fingerprints match, with a directory of buckets in memory.
+- `Sediment.Key`: a key compared with the keys inside a string of records, eight
+  bytes at a time and without a slice for each.
