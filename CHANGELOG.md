@@ -27,3 +27,7 @@ and this project adheres to the
   the published outputs. `HashLayout` has a new field, `cut`: `AsIs` for keys
   that are hashes already, or `Seeded seed` to hash each key first, for keys
   that others can choose. A seeded index takes keys of any length.
+- `Sediment.Manifest.Typed`: the manifest of a folder as a value, in version 2
+  of the format (generation, seed, keep, step, arrays, slots with stamp and
+  bound, indexes and runs by tier, tags), written and read on the line codec of
+  `Sediment.Manifest`, with a reason for each refusal.

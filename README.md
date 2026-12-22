@@ -23,6 +23,7 @@ which serves the Bitcoin block chain from it. It knows nothing of Bitcoin.
 | `Sediment.Fold` | The fold of the recent layer into the base, and the removal of files that no manifest names. |
 | `Sediment.Join` | Reads of the spans of keys across the base and the recent layer. |
 | `Sediment.Manifest` | The manifest: lines of words, a version, and the checks of its lines. Its rename is the commit. |
+| `Sediment.Manifest.Typed` | The manifest of a folder as a value, version 2: generation, seed, step, and every array, slots table, index and run with its files and counts. |
 | `Sediment.File`, `Sediment.CacheFirst` | Files read at a place with `pread`, from the page cache first and from the drive only when needed. Never `mmap`. |
 | `Sediment.Parallel` | Many reads at once, with the reads already in memory done in the thread of the caller. |
 | `Sediment.Drive` | Durable writes, renames and syncs. |
