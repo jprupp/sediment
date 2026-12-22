@@ -83,7 +83,7 @@ spec = do
       decodeManifest (replaceFirst "txids.397.dir 23" "txids.397.dir 33" designText) `shouldSatisfy` isLeft
     it "refuses two tiers of an index that differ in layout" $
       decodeManifest (replaceFirst "20740512 seeded" "20740512" designText)
-        `shouldBe` Left (Malformed "the two tiers of the index txids differ in fingerprint, payload or seeded")
+        `shouldBe` Left (Malformed "the two tiers of the index txids differ in payload or seeded")
   describe "encodeManifest" $ do
     it "writes the example of the design" $
       encodeManifest designManifest `shouldBe` Right designText

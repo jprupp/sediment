@@ -30,7 +30,10 @@ and this project adheres to the
   one it commits; `takeBack` sets back what a fold that did not commit filled, torn
   fills included, and cuts the file to the count of its manifest.
 - `Sediment.HashIndex`: a hash index from a key to the few payloads whose
-  fingerprints match, with a directory of buckets in memory.
+  fingerprints match, with a directory of buckets in memory. An index that
+  grows gains buckets: `layoutFor` gives a small index a wider fingerprint
+  (`knownBits`), so that a fold or a join can make it again from its own
+  records with the buckets of its count.
 - `Sediment.Seeded`: a random seed and SipHash-2-4 in Haskell (`keyed`: 8 bytes;
   `keyed128`: the 128-bit variant, 16 bytes), checked against
   the published outputs. `HashLayout` has a new field, `cut`: `AsIs` for keys

@@ -55,8 +55,9 @@
 -- line twice that may be there once, or a name twice (arrays and slots
 -- by name, indexes and runs by name and tier, tags by key); when a number
 -- is not in decimal digits or is out of its range; when the two tiers of
--- an index differ in fingerprint, payload or seeded flag; and when it is
--- another version ('OtherVersion').
+-- an index differ in payload or seeded flag (their buckets and
+-- fingerprints may differ: each tier has those of its size); and when it
+-- is another version ('OtherVersion').
 module Sediment.Manifest.Typed
   ( -- * The manifest
     Manifest (..),
@@ -271,8 +272,8 @@ checkManifest manifest = do
       unless (entry.payload >= 0) (Left (which <> " has a payload below 0 bytes"))
     checkTiers others entry =
       unless (all (\other -> other.name /= entry.name || sameLayout entry other) others) $
-        Left ("the two tiers of the index " <> BC.unpack entry.name <> " differ in fingerprint, payload or seeded")
-    sameLayout a b = (a.fingerprint, a.payload, a.seeded) == (b.fingerprint, b.payload, b.seeded)
+        Left ("the two tiers of the index " <> BC.unpack entry.name <> " differ in payload or seeded")
+    sameLayout a b = (a.payload, a.seeded) == (b.payload, b.seeded)
 
 -- | Refuses a word that is not a name.
 checkName :: String -> ByteString -> Either String ()

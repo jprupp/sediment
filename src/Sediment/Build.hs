@@ -96,7 +96,7 @@ import Data.Vector qualified as V
 import Data.Vector.Unboxed qualified as VU
 import Data.Word (Word64)
 import Sediment.Drive (removeIfThere, syncFolder, syncTogether, writeDurably)
-import Sediment.HashIndex (Directory, HashLayout (..), KeyCut (..), bucketBitsFor, buildIndex, buildPart, directoryBytes, directoryOf, recordOf)
+import Sediment.HashIndex (Directory, HashLayout (..), KeyCut (..), buildIndex, buildPart, directoryBytes, directoryOf, layoutFor, recordOf)
 import Sediment.Lock (LockFailure, releaseLock, takeLock)
 import Sediment.Manifest (FileName, fileNameText)
 import Sediment.Manifest.Typed (ArrayEntry (..), IndexEntry (..), Manifest (..), RunEntry (..), SlotsEntry (..), Tier (..), encodeManifest, namedFiles)
@@ -128,7 +128,7 @@ data State = State
     runsBegun :: !(Map Name (Maybe Word64)),
     -- | the indexes begun, and the bucket bits and the count of records
     -- of each one built
-    indexesBegun :: !(Map Name (Maybe (Int, Word64))),
+    indexesBegun :: !(Map Name (Maybe (HashLayout, Word64))),
     -- | what went wrong, the last first
     failures :: ![BuildFailure],
     -- | whether 'commit' or 'abandon' was called
@@ -231,7 +231,7 @@ checkSchema schema = do
     either (Left . (("the slots " <> show spec.name <> ": ") <>)) (const (Right ())) (slotShape spec.recordSize spec.stampSize)
   forM_ schema.indexes $ \spec -> do
     _ <- indexFiles spec.name 0
-    unless (spec.fingerprint == 2) (Left ("the index " <> show spec.name <> " has a fingerprint of " <> show spec.fingerprint <> " bytes: this version keeps 2"))
+    unless (spec.fingerprint == 2) (Left ("the index " <> show spec.name <> " has a fingerprint of " <> show spec.fingerprint <> " bytes: the fewest that this version keeps are 2"))
     unless (spec.keySize >= 1 && spec.payload >= 0) (Left ("the index " <> show spec.name <> " has keys of fewer than 1 byte, or a payload below 0"))
     unless (spec.seeded || spec.keySize >= 8) (Left ("the index " <> show spec.name <> " takes its keys as they are, and they have fewer than 8 bytes: make it seeded"))
   forM_ schema.runs $ \spec -> do
@@ -357,16 +357,16 @@ addIndexWith partBytes builder name paths = case [spec | spec <- builder.schema.
           Right (Right built) -> modifyMVar_ builder.state (\state -> pure state {indexesBegun = Map.insert name (Just built) state.indexesBegun})
 
 -- | Writes the index file and the directory of an index from the files
--- of its records: its bucket bits and its count of records, or why the
+-- of its records: its layout and its count of records, or why the
 -- files are not its records.
-writeIndex :: Int -> Seed -> IndexSpec -> [FilePath] -> FilePath -> FilePath -> IO (Either String (Int, Word64))
+writeIndex :: Int -> Seed -> IndexSpec -> [FilePath] -> FilePath -> FilePath -> IO (Either String (HashLayout, Word64))
 writeIndex partBytes seed spec paths indexPath directoryPath = do
   sizes <- forM paths (fmap (fromIntegral . fileSize) . getFileStatus)
   case [path | (path, size) <- zip paths sizes, size `mod` inSize /= 0] of
     path : _ -> pure (Left (path <> " is not whole records of " <> show inSize <> " bytes"))
     [] -> do
       let count = sum sizes `div` inSize
-          layout = HashLayout {bucketBits = bucketBitsFor count, payloadSize = spec.payload, cut = if spec.seeded then Seeded seed else AsIs}
+          layout = layoutFor [] count spec.payload (if spec.seeded then Seeded seed else AsIs)
           -- The fewest first bits of the buckets that cut the records in
           -- parts of partBytes at most, and no more bits than the buckets
           partBits = length (takeWhile (\b -> count * cutSize > max 1 partBytes * 2 ^ b) [0 .. layout.bucketBits - 1])
@@ -382,7 +382,7 @@ writeIndex partBytes seed spec paths indexPath directoryPath = do
         Left why -> pure (Left why)
         Right directory -> do
           BS.writeFile directoryPath (directoryBytes directory)
-          pure (Right (layout.bucketBits, fromIntegral count))
+          pure (Right (layout, fromIntegral count))
   where
     inSize = spec.keySize + spec.payload
     cutSize = 8 + spec.payload
@@ -525,9 +525,9 @@ commitWith syncs builder finish = do
         file <- named (slotsFile spec.name)
         pure SlotsEntry {name = spec.name, file, recordSize = spec.recordSize, stampSize = spec.stampSize, count, bound}
       indexes <- forM schema.indexes $ \spec -> case Map.lookup spec.name state.indexesBegun of
-        Just (Just (bucketBits, count)) -> do
+        Just (Just (layout, count)) -> do
           (file, directory) <- named (indexFiles spec.name 0)
-          pure IndexEntry {name = spec.name, tier = Base, file, directory, bucketBits, fingerprint = spec.fingerprint, payload = spec.payload, count, seeded = spec.seeded}
+          pure IndexEntry {name = spec.name, tier = Base, file, directory, bucketBits = layout.bucketBits, fingerprint = layout.fingerprintSize, payload = spec.payload, count, seeded = spec.seeded}
         _ -> Left (NotBuilt spec.name)
       runs <- forM schema.runs $ \spec -> case Map.lookup spec.name state.runsBegun of
         Just (Just bytes) -> do
@@ -564,7 +564,7 @@ commitWith syncs builder finish = do
       [(entry.name, entry.file, fromIntegral entry.count * entry.recordSize) | entry <- manifest.arrays]
         <> [(entry.name, entry.file, fromIntegral entry.count * entry.recordSize) | entry <- manifest.slots]
         <> concat
-          [ [ (entry.name, entry.file, fromIntegral entry.count * (2 + entry.payload)),
+          [ [ (entry.name, entry.file, fromIntegral entry.count * (entry.fingerprint + entry.payload)),
               (entry.name, entry.directory, 5 * (2 ^ entry.bucketBits + 1))
             ]
           | entry <- manifest.indexes

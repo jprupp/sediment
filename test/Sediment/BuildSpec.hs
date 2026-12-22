@@ -336,7 +336,7 @@ buildAll folder inputs = do
 -- candidates in an index of the folder.
 lookups :: FilePath -> IndexEntry -> KeyCut -> [ByteString] -> IO [Bool]
 lookups folder entry cut keys = do
-  let layout = HashLayout {bucketBits = entry.bucketBits, payloadSize = entry.payload, cut}
+  let layout = HashLayout {bucketBits = entry.bucketBits, fingerprintSize = entry.fingerprint, payloadSize = entry.payload, cut}
   Right directory <- loadDirectory layout <$> BS.readFile (folder </> fileNameText entry.directory)
   file <- bytesFile <$> BS.readFile (folder </> fileNameText entry.file)
   forM (zip [0 ..] keys) $ \(i, key) -> do

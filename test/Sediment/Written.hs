@@ -23,7 +23,7 @@ import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Word (Word64)
 import Sediment.Drive (writeDurably)
-import Sediment.HashIndex (HashLayout (..), KeyCut (..), bucketBitsFor, buildIndex, directoryBytes, recordOf)
+import Sediment.HashIndex (HashLayout (..), KeyCut (..), buildIndex, directoryBytes, layoutFor, recordOf)
 import Sediment.Manifest (FileName, fileName)
 import Sediment.Manifest.Typed
 import Sediment.Run (collect, sortedStream, storedKeys)
@@ -72,7 +72,7 @@ writeFolder folder schema keep seed contents = do
     pure SlotsEntry {name = spec.name, file = named spec.name ".slt", recordSize = spec.recordSize, stampSize = spec.stampSize, count = fromIntegral (length records), bound}
   indexes <- fmap concat . forM schema.indexes $ \spec ->
     forM (zip [Base, Recent] (tiersOf spec.name contents.indexEntries)) $ \(tier, entries) -> do
-      let layout = HashLayout {bucketBits = bucketBitsFor (length entries), payloadSize = spec.payload, cut = if spec.seeded then Seeded seed else AsIs}
+      let layout = layoutFor [] (length entries) spec.payload (if spec.seeded then Seeded seed else AsIs)
           suffix = "." <> tierNumber tier
           records = BS.concat [orFail (recordOf layout key payload) | (key, payload) <- entries]
           (bytes, directory) = orFail (buildIndex layout records)
@@ -85,7 +85,7 @@ writeFolder folder schema keep seed contents = do
             file = named spec.name (suffix <> ".idx"),
             directory = named spec.name (suffix <> ".dir"),
             bucketBits = layout.bucketBits,
-            fingerprint = spec.fingerprint,
+            fingerprint = layout.fingerprintSize,
             payload = spec.payload,
             count = fromIntegral (length entries),
             seeded = spec.seeded

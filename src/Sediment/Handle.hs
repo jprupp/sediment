@@ -178,7 +178,7 @@ import Sediment.Array (recordsAt)
 import Sediment.Drive (removeDurably, syncFile, syncFolder, syncTogether, writeDurably)
 import Sediment.File (Expected (..), File (..), openPart)
 import Sediment.Fold (removeUnnamed)
-import Sediment.HashIndex (HashIndex (..), HashLayout (..), KeyCut (..), buildIndex, directoryBytes, indexSize, loadDirectory)
+import Sediment.HashIndex (HashIndex (..), HashLayout (..), KeyCut (..), buildIndex, directoryBytes, indexSize, layoutFor, loadDirectory)
 import Sediment.HashIndex qualified as HashIndex
 import Sediment.Lock qualified as Lock
 import Sediment.Manifest (FileName, fileName, fileNameText)
@@ -594,7 +594,7 @@ dropReader opened = do
 
 -- | Runs an action on the current view and lets the view go, also after an
 -- exception or a kill: the way to read. Nothing of the view may leave the
--- action, such as the pull of a 'range'. Throws on a closed handle.
+-- action, such as the pull of a 'Sediment.Handle.range'. Throws on a closed handle.
 withView :: Sediment -> (View -> IO a) -> IO a
 withView sediment = bracket (current sediment) release
 
@@ -900,13 +900,13 @@ openFilesWith restore folder before manifest = do
           pure (entry.name, SlotsFile {file, shape, count = entry.count, bound = entry.bound})
         indexes <- forM (unique [entry.name | entry <- manifest.indexes]) $ \name ->
           fmap (name,) . forM (tiers name manifest.indexes) $ \entry -> do
-            let layout = HashLayout {bucketBits = entry.bucketBits, payloadSize = entry.payload, cut = if entry.seeded then Seeded manifest.seed else AsIs}
+            let layout = HashLayout {bucketBits = entry.bucketBits, fingerprintSize = entry.fingerprint, payloadSize = entry.payload, cut = if entry.seeded then Seeded manifest.seed else AsIs}
             directory <- case Map.lookup (entry.file, entry.count) knownDirectories of
               Just known | known.layout == layout -> pure known
               _ -> do
                 bytes <- BS.readFile (pathOf entry.directory)
                 either (throwIO . userError . ((pathOf entry.directory <> ": ") <>)) pure (loadDirectory layout bytes)
-            when (indexSize directory /= bytesOf entry.count (2 + entry.payload)) . throwIO . userError $
+            when (indexSize directory /= bytesOf entry.count (entry.fingerprint + entry.payload)) . throwIO . userError $
               pathOf entry.directory <> ": the directory is not of the " <> show entry.count <> " records of the manifest"
             file <- opening (pathOf entry.file, Exactly (indexSize directory))
             pure HashIndex {directory, file}
@@ -957,7 +957,7 @@ checkSchema schema options = do
   forM_ schema.slots $ \spec -> either (Left . (("the slots " <> show spec.name <> ": ") <>)) (const (Right ())) (slotShape spec.recordSize spec.stampSize)
   forM_ schema.indexes $ \spec -> do
     unless (spec.fingerprint == 2) . Left $
-      "the index " <> show spec.name <> " has a fingerprint of " <> show spec.fingerprint <> " bytes: this version keeps 2"
+      "the index " <> show spec.name <> " has a fingerprint of " <> show spec.fingerprint <> " bytes: the fewest that this version keeps are 2"
     unless (spec.seeded || spec.keySize >= 8) . Left $
       "the index " <> show spec.name <> " takes its keys as they are, and they have fewer than 8 bytes: make it seeded"
   -- The checks of the layer: names twice, sizes below 1
@@ -996,8 +996,8 @@ matches schema options manifest = do
       let entries = [entry | entry <- manifest.indexes, entry.name == spec.name]
       unless (any (\entry -> entry.tier == Base) entries) (Left ("the index " <> show spec.name <> " has no base tier"))
       forM_ entries $ \entry ->
-        unless ((entry.fingerprint, entry.payload, entry.seeded) == (spec.fingerprint, spec.payload, spec.seeded)) . Left $
-          "the index " <> show spec.name <> " of the folder has another fingerprint, payload or seeding"
+        unless (entry.fingerprint >= spec.fingerprint && (entry.payload, entry.seeded) == (spec.payload, spec.seeded)) . Left $
+          "the index " <> show spec.name <> " of the folder has a smaller fingerprint, or another payload or seeding"
     forM_ schema.runs $ \spec -> do
       let entries = [entry | entry <- manifest.runs, entry.name == spec.name]
       unless (any (\entry -> entry.tier == Base) entries) (Left ("the run " <> show spec.name <> " has no base tier"))
@@ -1034,10 +1034,10 @@ createEmpty folder schema options = do
       indexes <- forM schema.indexes $ \spec -> do
         file <- named spec.name ".0.idx"
         directory <- named spec.name ".0.dir"
-        let layout = HashLayout {bucketBits = 0, payloadSize = spec.payload, cut = if spec.seeded then Seeded seed else AsIs}
+        let layout = layoutFor [] 0 spec.payload (if spec.seeded then Seeded seed else AsIs)
         (bytes, built) <- buildIndex layout BS.empty
         pure
-          ( IndexEntry {name = spec.name, tier = Base, file, directory, bucketBits = 0, fingerprint = spec.fingerprint, payload = spec.payload, count = 0, seeded = spec.seeded},
+          ( IndexEntry {name = spec.name, tier = Base, file, directory, bucketBits = layout.bucketBits, fingerprint = layout.fingerprintSize, payload = spec.payload, count = 0, seeded = spec.seeded},
             [(file, bytes), (directory, directoryBytes built)]
           )
       runs <- forM schema.runs $ \spec -> do

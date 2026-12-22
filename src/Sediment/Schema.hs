@@ -77,7 +77,8 @@ data SlotSpec = SlotSpec
 data IndexSpec = IndexSpec
   { name :: !Name,
     keySize :: !Int,
-    -- | bytes of the fingerprint kept in a bucket
+    -- | the fewest bytes of the fingerprint kept in a bucket. A small index
+    -- keeps more, to grow ("Sediment.HashIndex").
     fingerprint :: !Int,
     payload :: !Int,
     -- | whether keys go through the folder's seeded hash first

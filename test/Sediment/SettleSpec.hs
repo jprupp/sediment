@@ -11,7 +11,8 @@
 -- base and recent values combined, and drops the keys that are gone.
 module Sediment.SettleSpec (spec) where
 
-import Control.Concurrent (ThreadId, forkIO)
+import Control.Concurrent (ThreadId, forkIO, getNumCapabilities)
+import Control.Concurrent.Async (forConcurrently)
 import Control.Concurrent.MVar
 import Control.Exception (Exception, SomeException, throwIO, try)
 import Control.Monad (forM, forM_, unless, when)
@@ -162,11 +163,46 @@ spec = do
         maintain sediment `shouldReturn` Right (Folded 2)
         readsAre sediment (modelOf steps)
 
-  describe "a crash in a fold or a join (test 2)" $
+    it "gives an index that grows the buckets of its count, in a fold and in a join" $ withFolder $ \folder -> do
+      let steps = take 13 bulkSteps
+          ids view = [(e.tier, e.count, e.bucketBits) | e <- view.opened.manifest.indexes]
+      withOpen folder schema options $ \sediment -> do
+        withCurrent sediment $ \view -> ids view `shouldBe` [(Base, 0, 0)]
+        mapM_ (pushed sediment >=> release) (take 7 steps)
+        maintain sediment `shouldReturn` Right (Folded 2)
+        withCurrent sediment $ \view -> ids view `shouldBe` [(Base, 0, 0), (Recent, 262, 1)]
+        mapM_ (pushed sediment >=> release) (drop 7 steps)
+        old <- current sediment
+        -- The recent tier is made again from itself, with more buckets
+        maintain sediment `shouldReturn` Right (Folded 6)
+        withCurrent sediment $ \view -> do
+          ids view `shouldBe` [(Base, 0, 0), (Recent, 8 * 131, 3)]
+          missing sediment view steps `shouldReturn` []
+        missing sediment old steps `shouldReturn` []
+        release old
+      withOpen folder schema options {joinAbove = 0} $ \sediment -> do
+        old <- current sediment
+        untilIdle (maintain sediment) `shouldReturn` Right [Joined "ids", Joined "last", Joined "acts"]
+        withCurrent sediment $ \view -> do
+          ids view `shouldBe` [(Base, 8 * 131, 3)]
+          missing sediment view (take 8 steps) `shouldReturn` []
+        ids old `shouldBe` [(Base, 0, 0), (Recent, 8 * 131, 3)]
+        missing sediment old (take 8 steps) `shouldReturn` []
+        release old
+
+  describe "a crash in a fold or a join (test 2)" $ do
     modifyMaxSuccess (const 10) $
       prop "opens to one manifest's files, replays to the model, and keeps the views" $
         forAll (choose (7, 9) >>= \n -> vectorOf n genRaw) $ \raws ->
-          ioProperty (crashes (validSteps 0 emptyModel raws))
+          ioProperty (crashes [] (validSteps 0 emptyModel raws))
+    -- Two steps are in the base first, in 2 buckets; the fold of four more
+    -- and its join give it 4
+    it "does so while the buckets of an index grow" $ do
+      let (before', steps) = splitAt 7 (take 11 bulkSteps)
+      result <- crashes before' steps
+      quickCheckWithResult stdArgs {chatty = False} result >>= \case
+        Success {} -> pure ()
+        failure -> expectationFailure (output failure)
 
   describe "a join (test 4)" $ do
     modifyMaxSuccess (const 10) $
@@ -238,6 +274,26 @@ fixedRaw h =
 
 fixedSteps :: Word8 -> [Step]
 fixedSteps branch = validSteps branch emptyModel (map fixedRaw [0 .. 30])
+
+-- | The fixed steps, each with 130 more entries of the index: a key of
+-- their own each, whose payload is a part of it.
+bulkSteps :: [Step]
+bulkSteps =
+  [ step {entries = [(name, items <> [(BS.pack [1, 0, h, i], BS.pack [h, i]) | i <- [0 .. 129]]) | (name, items) <- step.entries]}
+  | (h, step) <- zip [0 ..] (fixedSteps 0)
+  ]
+
+-- | The keys of the index's entries in the steps whose payload is not
+-- among their candidates in a view.
+missing :: Sediment -> View -> [Step] -> IO [ByteString]
+missing sediment view steps =
+  concat
+    <$> forM
+      [entry | step <- steps, (_, entries) <- step.entries, entry <- entries]
+      ( \(key, payload) -> do
+          found <- candidates view (tablesOf sediment).ids key
+          pure [key | payload `notElem` found]
+      )
 
 emptyModel :: Model
 emptyModel = Model {files = emptyContents, steps = []}
@@ -402,33 +458,51 @@ crasher at = do
 losePower :: Crasher -> IO ()
 losePower c = readIORef c.dirty >>= mapM_ (\(path, was) -> maybe (removeIfThere path) (BS.writeFile path) was) . Map.toList
 
-crashes :: [Step] -> IO Property
-crashes steps = go 0
+-- | A crash at every effect of the upkeep that follows some steps, on a
+-- folder that settled the steps before them. Each crash has a folder of
+-- its own, so the crashes at as many effects as there are capabilities,
+-- each with both losses, run at once; the verdict is that of the first
+-- effect, in order, that fails or that the upkeep passes without a crash.
+crashes :: [Step] -> [Step] -> IO Property
+crashes before' steps = getNumCapabilities >>= \width -> go width 0
   where
-    go at
-      | at > 500 = pure (counterexample "more than 500 effects" False)
+    go width from
+      | from > 500 = pure (counterexample "more than 500 effects" False)
       | otherwise = do
-          results <- forM [PowerLoss, ProcessCrash] $ \loss -> withFolder (\folder -> crashAt folder loss at steps)
-          case [why | Left why <- results] of
-            why : _ -> pure (counterexample ("a crash at effect " <> show at <> ": " <> why) False)
-            []
-              | and [finished | Right finished <- results] -> pure (property True)
-              | otherwise -> go (at + 1)
+          batch <- forConcurrently [from .. from + width - 1] $ \at ->
+            (at,) <$> forConcurrently [PowerLoss, ProcessCrash] (\loss -> withFolder (\folder -> crashAt folder loss at before' steps))
+          let verdicts =
+                [ verdict
+                | (at, results) <- batch,
+                  verdict <- case [why | Left why <- results] of
+                    why : _ -> [counterexample ("a crash at effect " <> show at <> ": " <> why) False]
+                    []
+                      | and [finished | Right finished <- results] -> [property True]
+                      | otherwise -> []
+                ]
+          case verdicts of
+            verdict : _ -> pure verdict
+            [] -> go width (from + width)
 
--- | Pushes the steps, maintains with a crash at an effect, opens again,
--- replays and maintains: whether it ran to the end without a crash, or
--- what differs.
-crashAt :: FilePath -> Loss -> Int -> [Step] -> IO (Either String Bool)
-crashAt folder loss at steps = do
+-- | Pushes the steps before and maintains, then pushes the others,
+-- maintains with a crash at an effect, opens again, replays and
+-- maintains: whether it ran to the end without a crash, or what differs.
+crashAt :: FilePath -> Loss -> Int -> [Step] -> [Step] -> IO (Either String Bool)
+crashAt folder loss at before' after' = do
   let options' = options {joinAbove = 0}
+      steps = before' <> after'
       model = modelOf steps
       folded = steps !! (length steps - options.keep - 1)
       check sediment what view = do
         seen <- observe sediment view
-        pure (maybe [] (\d -> [what <> ": " <> show d]) (firstDifference model seen))
+        lost <- missing sediment view steps
+        pure (maybe [] (\d -> [what <> ": " <> show d]) (firstDifference model seen) <> [what <> ": no payload for " <> show lost | not (null lost)])
   c <- crasher at
   sediment <- open folder schema options' >>= either (fail . show) pure
-  mapM_ (pushed sediment >=> release) steps
+  mapM_ (pushed sediment >=> release) before'
+  _ <- untilIdle (maintain sediment) >>= either (fail . show) pure
+  start <- settled sediment
+  mapM_ (pushed sediment >=> release) after'
   view <- current sediment
   first <- check sediment "the view before" view
   outcome <- try @Crash (untilIdle (maintainWith c.drive sediment))
@@ -439,16 +513,16 @@ crashAt folder loss at steps = do
   later <- withOpen folder schema options' $ \reopened -> do
     top <- settled reopened
     let replay = [step | step <- steps, maybe True (\stepId -> step.id.height > stepId.height) top]
-        settledWell = [show loss <> ": settled at " <> show top | top `notElem` [Nothing, Just folded.id]]
+        settledWell = [show loss <> ": settled at " <> show top | top `notElem` [start, Just folded.id]]
     mapM_ (pushed reopened >=> release) replay
-    replayed <- withCurrent reopened (\v -> firstDifference model <$> observe reopened v)
+    replayed <- withCurrent reopened (check reopened (show loss <> ": after the replay"))
     maintained <- untilIdle (maintain reopened)
-    final <- withCurrent reopened (\v -> firstDifference model <$> observe reopened v)
+    final <- withCurrent reopened (check reopened (show loss <> ": after maintain"))
     pure $
       settledWell
-        <> maybe [] (\d -> [show loss <> ": after the replay: " <> show d]) replayed
+        <> replayed
         <> either (\why -> [show loss <> ": maintain: " <> show why]) (const []) maintained
-        <> maybe [] (\d -> [show loss <> ": after maintain: " <> show d]) final
+        <> final
   release view
   let problems = first <> during <> afterClose <> later
       finished = case outcome of

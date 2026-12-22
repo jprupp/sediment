@@ -74,11 +74,12 @@
 -- from an empty value as a read does, give an empty value.
 --
 -- An index tier is rebuilt from the records of the tiers before and the
--- new entries. A record keeps only the bits of its key that its bucket
--- and its fingerprint need, so a tier is rebuilt with at most the bucket
--- bits of the tier that it comes from: a recent tier keeps its bits, a
--- new recent tier takes those of the base or those of its count,
--- whichever are more, and a join takes the fewer of the two tiers'.
+-- new entries, each time with the bucket bits that its count of records
+-- needs ('Sediment.HashIndex.layoutFor'), so the buckets of an index that
+-- grows from nothing stay as full as those of one that is built whole.
+-- The files of the tiers before are only read, and their bits stay: a
+-- view of them, or the manifest before after a crash, reads them as they
+-- are.
 module Sediment.Settle
   ( -- * Upkeep
     maintain,
@@ -94,7 +95,7 @@ where
 import Control.Concurrent.MVar (withMVar)
 import Control.Exception (Exception, IOException, SomeException, finally, fromException, mask, mask_, throwIO, try, uninterruptibleMask_)
 import Control.Monad (forM, forM_, unless, when)
-import Data.Bits (shiftL, shiftR, (.|.))
+import Data.Bits (shiftL, shiftR)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
@@ -110,7 +111,7 @@ import Sediment.Drive (removeDurably, syncFile, syncFolder, syncTogether, tempor
 import Sediment.File (File (..))
 import Sediment.Fold (removeUnnamed, writeRecent)
 import Sediment.Handle hiding (count)
-import Sediment.HashIndex (Directory (..), HashIndex (..), HashLayout (..), KeyCut (..), bucketBitsFor, bucketRecords, buildPart, directoryBytes, directoryOf, indexSize, recordOf)
+import Sediment.HashIndex (Directory (..), HashIndex (..), HashLayout (..), KeyCut (..), bucketOfRecord, bucketRecords, buildPart, directoryBytes, directoryOf, indexSize, knownBits, layoutFor, recordOf)
 import Sediment.Manifest (FileName, fileNameText)
 import Sediment.Manifest.Typed (ArrayEntry (..), IndexEntry (..), Manifest (..), RunEntry (..), SlotsEntry (..), Tier (..), decodeManifest, encodeManifest, namedFiles)
 import Sediment.Names (indexFiles, runFiles)
@@ -266,7 +267,7 @@ plan sediment writer = case writer.stuck of
 joinDue :: (Integral a) => a -> Manifest -> Maybe Job
 joinDue above manifest =
   listToMaybe $
-    [JoinIndex entry.name | entry <- manifest.indexes, entry.tier == Recent, toInteger entry.count * toInteger (2 + entry.payload) > toInteger above]
+    [JoinIndex entry.name | entry <- manifest.indexes, entry.tier == Recent, toInteger entry.count * toInteger (entry.fingerprint + entry.payload) > toInteger above]
       <> [JoinRun entry.name | entry <- manifest.runs, entry.tier == Recent, toInteger entry.count > toInteger above]
 
 -- | Writes the files of a job, up to the commit, and opens them: the new
@@ -397,21 +398,17 @@ foldFiles drive sediment view taken = do
 -- and the entries of a fold: its entry and the names of its files.
 foldIndex :: Drive -> FilePath -> Manifest -> Word64 -> Name -> [(IndexEntry, HashIndex)] -> [(ByteString, ByteString)] -> IO (IndexEntry, [FilePath])
 foldIndex drive folder old generation name tiers' entries = do
-  let base = [(entry, index) | (entry, index) <- tiers', entry.tier == Base]
-      recent = [(entry, index) | (entry, index) <- tiers', entry.tier == Recent, entry.count > 0]
+  let recent = [(entry, index) | (entry, index) <- tiers', entry.tier == Recent, entry.count > 0]
       template = case tiers' of
         (entry, _) : _ -> entry
         [] -> error "Sediment: an index with no base tier"
-      added = length entries
-      bits = case recent of
-        (entry, _) : _ -> entry.bucketBits
-        [] -> maximum (bucketBitsFor added : [entry.bucketBits | (entry, _) <- base, entry.count > 0])
-      layout = HashLayout {bucketBits = bits, payloadSize = template.payload, cut = if template.seeded then Seeded old.seed else AsIs}
+      total = length entries + sum [fromIntegral entry.count | (entry, _) <- recent]
+      layout = layoutFor [index.directory.layout | (_, index) <- recent] total template.payload (if template.seeded then Seeded old.seed else AsIs)
   records <- orFail (mapM (uncurry (recordOf layout)) entries)
   (file, directory) <- orFail (indexFiles name generation)
   count <- writeIndex drive folder file directory layout (map snd recent) records
   pure
-    ( IndexEntry {name, tier = Recent, file, directory, bucketBits = bits, fingerprint = template.fingerprint, payload = template.payload, count, seeded = template.seeded},
+    ( IndexEntry {name, tier = Recent, file, directory, bucketBits = layout.bucketBits, fingerprint = layout.fingerprintSize, payload = template.payload, count, seeded = template.seeded},
       [fileNameText file, fileNameText directory]
     )
 
@@ -428,13 +425,11 @@ joinIndex drive sediment view name = attempt $ do
       template = case tiers' of
         (entry, _) : _ -> entry
         [] -> error "Sediment: an index with no base tier"
-      bits = case sources of
-        [] -> 0
-        _ -> minimum [entry.bucketBits | (entry, _) <- sources]
-      layout = HashLayout {bucketBits = bits, payloadSize = template.payload, cut = if template.seeded then Seeded old.seed else AsIs}
+      total = sum [fromIntegral entry.count | (entry, _) <- sources]
+      layout = layoutFor [index.directory.layout | (_, index) <- sources] total template.payload (if template.seeded then Seeded old.seed else AsIs)
   (file, directory) <- orFail (indexFiles name generation)
   count <- writeIndex drive sediment.folder file directory layout (map snd sources) []
-  let entry = IndexEntry {name, tier = Base, file, directory, bucketBits = bits, fingerprint = template.fingerprint, payload = template.payload, count, seeded = template.seeded}
+  let entry = IndexEntry {name, tier = Base, file, directory, bucketBits = layout.bucketBits, fingerprint = layout.fingerprintSize, payload = template.payload, count, seeded = template.seeded}
       indexes = concat [if other == name then [entry] else entriesOf other old.indexes | other <- tableNames [e.name | e <- old.indexes]]
   pure (retabled old generation indexes old.runs, [fileNameText file, fileNameText directory])
 
@@ -588,15 +583,15 @@ writeIndex drive folder file directory layout sources news = do
       each = max 1 ((buckets + parts - 1) `div` parts)
       sorted = List.sortOn (BS.take 8) news
   forM_ sources $ \source ->
-    when (source.directory.layout.bucketBits < layout.bucketBits) . orFail . Left $
-      "an index tier of " <> show source.directory.layout.bucketBits <> " bucket bits cannot make one of " <> show layout.bucketBits
+    when (knownBits source.directory.layout < knownBits layout) . orFail . Left $
+      "an index tier that knows " <> show (knownBits source.directory.layout) <> " bits of its keys cannot make one that knows " <> show (knownBits layout)
   act drive (Writes [path, directoryPath]) $ do
     counts <- withBinaryFile path WriteMode $ \handle -> do
       let go from rest counted
             | from >= buckets = pure (reverse counted)
             | otherwise = do
                 let to = min buckets (from + each)
-                    (here, more) = span ((< to) . bucketOf) rest
+                    (here, more) = span ((< to) . bucketOfRecord layout) rest
                 olds <- mapM (\source -> recordsOf source from to) sources
                 (bytes, part) <- orFail (buildPart layout from to (BS.concat (olds <> here)))
                 BS.hPut handle bytes
@@ -606,19 +601,27 @@ writeIndex drive folder file directory layout sources news = do
     BS.writeFile directoryPath (directoryBytes built)
     pure (fromIntegral (VU.sum (VU.concat counts)))
   where
-    bucketOf record
-      | layout.bucketBits == 0 = 0
-      | otherwise = fromIntegral (BS.foldl' (\n b -> n `shiftL` 8 .|. fromIntegral b) (0 :: Word64) (BS.take 8 record) `shiftR` (64 - layout.bucketBits)) :: Int
     -- The records of a tier in the buckets of the layout from one to
-    -- before another: its own buckets that they cover
+    -- before another, from the buckets of the tier that hold them. With
+    -- fewer buckets than the layout, the tier's first and last may hold
+    -- others too, which are left out: they are in order
     recordsOf source from to = do
       let shift = source.directory.layout.bucketBits - layout.bucketBits
-          first = from `shiftL` shift
-          past = to `shiftL` shift
+          (first, past)
+            | shift >= 0 = (from `shiftL` shift, to `shiftL` shift)
+            | otherwise = (from `shiftR` negate shift, ((to - 1) `shiftR` negate shift) + 1)
           start = source.directory.starts VU.! first
           size = source.directory.starts VU.! past - start
       bytes <- if size == 0 then pure BS.empty else source.file.range start size
-      orFail (bucketRecords source.directory first past bytes)
+      records <- orFail (bucketRecords source.directory first past bytes)
+      let size' = 8 + layout.payloadSize
+          bucketAt i = bucketOfRecord layout (BS.drop (i * size') records)
+          (before, rest) = span ((< from) . bucketAt) [0 .. BS.length records `div` size' - 1]
+          here = takeWhile ((< to) . bucketAt) rest
+      pure $
+        if shift >= 0
+          then records
+          else BS.take (length here * size') (BS.drop (length before * size') records)
 
 -- * Helpers
 

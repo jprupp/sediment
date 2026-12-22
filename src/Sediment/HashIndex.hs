@@ -24,8 +24,8 @@
 -- The first bits of a key are cut in two parts:
 --
 -- @
---    key :  [ b bits: bucket ][ 2 bytes: fingerprint ][ the rest: not stored ]
---    index :  records of 2 + p bytes (fingerprint, payload), grouped by bucket,
+--    key :  [ b bits: bucket ][ f bytes: fingerprint ][ the rest: not stored ]
+--    index :  records of f + p bytes (fingerprint, payload), grouped by bucket,
 --             sorted in each bucket
 --    directory :  2^b + 1 offsets of 5 bytes: where each bucket starts in the
 --                 index, then its end. Held in memory.
@@ -33,12 +33,31 @@
 --
 -- The bucket of a key is found by arithmetic, its start by one look in
 -- the directory, and one read brings the whole bucket. The records whose
--- 2 bytes match are the candidates. With @b@ chosen so that a bucket
--- holds 128 to 256 records ('bucketBitsFor'), a wrong candidate appears
--- in about 0.3% of lookups (178 ÷ 65,536 for 178 records a bucket), and
--- the check of the caller rejects it. The place in the file stands for
--- the @b@ bits of the bucket: that is why 2 stored bytes do the work of
--- 5 for 23 bits.
+-- fingerprints match are the candidates. With @b@ chosen so that a bucket
+-- holds 128 to 256 records ('bucketBitsFor') and 2 bytes of fingerprint,
+-- a wrong candidate appears in about 0.3% of lookups (178 ÷ 65,536 for
+-- 178 records a bucket), and the check of the caller rejects it. The
+-- place in the file stands for the @b@ bits of the bucket: that is why 2
+-- stored bytes do the work of 5 for 23 bits.
+--
+-- == An index that grows
+--
+-- An index that grows is made again from its own records, with more
+-- buckets. A record knows its bucket and its fingerprint and no more of
+-- its key ('knownBits'), and the bits of the new bucket and of the new
+-- fingerprint must be among them. So an index of few buckets has a wider
+-- fingerprint: 'layoutFor' gives every index 39 known bits, enough for
+-- 23 bits of bucket and 2 bytes of fingerprint.
+--
+-- @
+--    records of the index :  256    2^15   2^16   2^23   2^24   2^31
+--    b, bits of bucket    :  0      7      8      15     16     23
+--    f, bytes             :  5      4      4      3      3      2
+-- @
+--
+-- An index that grew past 2^31 records keeps its 23 bits, and its
+-- buckets fill further; one built from the keys ("Sediment.Build") takes
+-- the bits that it needs.
 --
 -- The key is taken as it is ('AsIs'): keys that are hashes already. A
 -- caller whose keys are not spread evenly, or can be chosen by others,
@@ -59,7 +78,10 @@ module Sediment.HashIndex
     HashLayout (..),
     KeyCut (..),
     bucketBitsFor,
+    layoutFor,
+    knownBits,
     recordOf,
+    bucketOfRecord,
 
     -- * Building
     buildIndex,
@@ -80,14 +102,14 @@ module Sediment.HashIndex
 where
 
 import Control.Monad (forM_, unless, when)
-import Data.Bits (shiftL, shiftR, (.&.), (.|.))
+import Data.Bits (shiftL, shiftR, (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Internal (unsafeCreate)
 import Data.ByteString.Unsafe (unsafeIndex, unsafeUseAsCString)
 import Data.Vector.Unboxed qualified as VU
 import Data.Vector.Unboxed.Mutable qualified as VUM
-import Data.Word (Word16, Word64, Word8)
+import Data.Word (Word64, Word8)
 import Foreign.Marshal.Utils (copyBytes)
 import Foreign.Ptr (Ptr, castPtr, plusPtr)
 import Foreign.Storable (pokeByteOff)
@@ -100,6 +122,9 @@ import System.IO.Unsafe (unsafePerformIO)
 data HashLayout = HashLayout
   { -- | the bits of a key that choose its bucket: 0 to 32
     bucketBits :: !Int,
+    -- | the bytes of the fingerprint of each record: 2 or more, and with
+    -- the bucket bits 64 bits or fewer
+    fingerprintSize :: !Int,
     -- | the bytes of the payload of each record
     payloadSize :: !Int,
     -- | what is done to a key before it is cut
@@ -123,9 +148,35 @@ data KeyCut
 bucketBitsFor :: Int -> Int
 bucketBitsFor count = length (takeWhile (\bits -> count > 256 * 2 ^ bits) [0 .. 31 :: Int])
 
+-- | The layout for an index of so many records, of a payload size and a
+-- cut, made from indexes of these layouts and from any new keys: the
+-- bucket bits of 'bucketBitsFor', and a fingerprint wide enough for the
+-- index to grow (the head of the module). The bucket bits are fewer when
+-- the indexes do not know enough bits of their keys.
+layoutFor :: [HashLayout] -> Int -> Int -> KeyCut -> HashLayout
+layoutFor sources count payloadSize cut
+  | known >= growthBits =
+      let bucketBits = min (known - 16) (bucketBitsFor count)
+       in HashLayout {bucketBits, fingerprintSize = max 2 ((growthBits - bucketBits + 7) `div` 8), payloadSize, cut}
+  | otherwise = HashLayout {bucketBits = known - 16, fingerprintSize = 2, payloadSize, cut}
+  where
+    known = minimum (64 : map knownBits sources)
+
+-- | The bits of each key that an index keeps so that it can grow: 23 of
+-- bucket and 16 of fingerprint.
+growthBits :: Int
+growthBits = 39
+
+-- | The first bits of its key that a record of a layout knows: those of
+-- its bucket and of its fingerprint, but no more than 39, or 16 past the
+-- bucket. The fingerprint holds zeros past them, since an index made from
+-- another may not have them.
+knownBits :: HashLayout -> Int
+knownBits layout = min (layout.bucketBits + 8 * layout.fingerprintSize) (max growthBits (layout.bucketBits + 16))
+
 -- | The bytes of a stored record: the fingerprint and the payload.
 storedSize :: HashLayout -> Int
-storedSize layout = 2 + layout.payloadSize
+storedSize layout = layout.fingerprintSize + layout.payloadSize
 
 -- | The bytes of a record that 'buildIndex' takes: the first 8 bytes of
 -- the key, then the payload.
@@ -155,15 +206,23 @@ cutKey layout key = case layout.cut of
 prefixOf :: ByteString -> Word64
 prefixOf bytes = foldl (\n i -> n `shiftL` 8 .|. fromIntegral (unsafeIndex bytes i)) 0 [0 .. 7]
 
+-- | The bucket of a record of 'recordOf' in a layout.
+bucketOfRecord :: HashLayout -> ByteString -> Int
+bucketOfRecord layout = bucketOf layout . prefixOf
+
 -- | The bucket of a prefix.
 bucketOf :: HashLayout -> Word64 -> Int
 bucketOf layout prefix
   | layout.bucketBits == 0 = 0
   | otherwise = fromIntegral (prefix `shiftR` (64 - layout.bucketBits))
 
--- | The fingerprint of a prefix: the 16 bits after its bucket.
-fingerprintOf :: HashLayout -> Word64 -> Word16
-fingerprintOf layout prefix = fromIntegral ((prefix `shiftR` (48 - layout.bucketBits)) .&. 0xffff)
+-- | The fingerprint of a prefix: the bytes after its bucket, with zeros
+-- past the bits that the layout knows.
+fingerprintOf :: HashLayout -> Word64 -> Word64
+fingerprintOf layout prefix = (known `shiftL` layout.bucketBits) `shiftR` (64 - 8 * layout.fingerprintSize)
+  where
+    past = 64 - knownBits layout
+    known = (prefix `shiftR` past) `shiftL` past
 
 -- | The count of buckets.
 bucketCount :: HashLayout -> Int
@@ -173,6 +232,7 @@ bucketCount layout = 2 ^ layout.bucketBits
 checkLayout :: HashLayout -> Either String ()
 checkLayout layout = do
   unless (layout.bucketBits >= 0 && layout.bucketBits <= 32) (Left "the bucket bits of a hash index are not 0 to 32")
+  unless (layout.fingerprintSize >= 2 && layout.bucketBits + 8 * layout.fingerprintSize <= 64) (Left "the fingerprint of a hash index is of fewer than 2 bytes, or ends past the first 64 bits of its key")
   unless (layout.payloadSize >= 0) (Left "the payload of a hash index has a negative size")
 
 -- | The index and its directory, from records of 'recordOf' one after
@@ -216,9 +276,9 @@ buildPart layout from to records = do
           forM_ [0 .. count - 1] $ \i -> do
             let fingerprint = fingerprintOf layout (prefixes VU.! i)
                 at = i * storedSize layout
-            pokeByteOff out at (fromIntegral (fingerprint `shiftR` 8) :: Word8)
-            pokeByteOff out (at + 1) (fromIntegral fingerprint :: Word8)
-            copyBytes (out `plusPtr` (at + 2)) (castPtr input `plusPtr` (i * recordSize layout + 8) :: Ptr Word8) layout.payloadSize
+            forM_ [0 .. layout.fingerprintSize - 1] $ \b ->
+              pokeByteOff out (at + b) (fromIntegral (fingerprint `shiftR` (8 * (layout.fingerprintSize - 1 - b))) :: Word8)
+            copyBytes (out `plusPtr` (at + layout.fingerprintSize)) (castPtr input `plusPtr` (i * recordSize layout + 8) :: Ptr Word8) layout.payloadSize
       counts = unsafePerformIO $ do
         counted <- VUM.replicate (to - from) (0 :: Int)
         VU.forM_ prefixes $ \prefix -> VUM.modify counted (+ 1) (bucketOf layout prefix - from)
@@ -236,8 +296,9 @@ directoryOf layout counts = do
   pure Directory {layout, starts = VU.scanl' (+) 0 (VU.map (* storedSize layout) counts)}
 
 -- | The records of an index, as 'buildIndex' takes them, with the bits of
--- each key past its fingerprint as zeros: an index built again from them
--- is the same index.
+-- each key that the index does not know ('knownBits') as zeros, in the
+-- order of the index: an index of its layout built from them is the same
+-- index, and one of a layout of 'layoutFor' finds the same keys.
 indexRecords :: Directory -> ByteString -> Either String ByteString
 indexRecords directory = bucketRecords directory 0 (bucketCount directory.layout)
 
@@ -259,13 +320,21 @@ bucketRecords directory from to bytes = do
     unsafeUseAsCString bytes $ \input ->
       forM_ [0 .. count - 1] $ \i -> do
         let at = i * storedSize layout
-            fingerprint = fromIntegral (unsafeIndex bytes at) `shiftL` 8 .|. fromIntegral (unsafeIndex bytes (at + 1)) :: Word64
+            fingerprint = fingerprintAt layout bytes at
             bucket = fromIntegral (bucketsOf VU.! i) :: Word64
-            prefix
-              | layout.bucketBits == 0 = fingerprint `shiftL` 48
-              | otherwise = bucket `shiftL` (64 - layout.bucketBits) .|. fingerprint `shiftL` (48 - layout.bucketBits)
+            -- With no bucket bit, the bucket is 0 and its shift gives 0
+            prefix = bucket `shiftL` (64 - layout.bucketBits) .|. fingerprint `shiftL` (64 - layout.bucketBits - 8 * layout.fingerprintSize)
         forM_ [0 .. 7] $ \b -> pokeByteOff out (i * recordSize layout + b) (fromIntegral (prefix `shiftR` (56 - 8 * b)) :: Word8)
-        copyBytes (out `plusPtr` (i * recordSize layout + 8)) (castPtr input `plusPtr` (at + 2) :: Ptr Word8) layout.payloadSize
+        copyBytes (out `plusPtr` (i * recordSize layout + 8)) (castPtr input `plusPtr` (at + layout.fingerprintSize) :: Ptr Word8) layout.payloadSize
+
+-- | The fingerprint of the record at a place in the bytes of an index.
+fingerprintAt :: HashLayout -> ByteString -> Int -> Word64
+fingerprintAt layout bytes at = go 0 0
+  where
+    go :: Int -> Word64 -> Word64
+    go b n
+      | b == layout.fingerprintSize = n
+      | otherwise = go (b + 1) (n `shiftL` 8 .|. fromIntegral (unsafeIndex bytes (at + b)))
 
 -- | Where each bucket of an index starts, in bytes, then where the last
 -- ends: held in memory.
@@ -326,15 +395,16 @@ candidates index key = case cutKey index.directory.layout key of
 
 -- | The payloads of the records of a bucket whose fingerprint is the one
 -- given. The records are in the order of their fingerprints, so the walk
--- stops past it.
-candidatesIn :: HashLayout -> ByteString -> Word16 -> [ByteString]
+-- stops past it. The fingerprints are compared as bytes, the most
+-- significant first: the same order as their numbers.
+candidatesIn :: HashLayout -> ByteString -> Word64 -> [ByteString]
 candidatesIn layout bytes fingerprint = go 0
   where
     size = storedSize layout
+    wanted = BS.pack [fromIntegral (fingerprint `shiftR` (8 * (layout.fingerprintSize - 1 - b))) | b <- [0 .. layout.fingerprintSize - 1]]
     go at
       | at + size > BS.length bytes = []
-      | otherwise = case compare (fingerprintAt at) fingerprint of
+      | otherwise = case compare (BS.take layout.fingerprintSize (BS.drop at bytes)) wanted of
           LT -> go (at + size)
-          EQ -> BS.take layout.payloadSize (BS.drop (at + 2) bytes) : go (at + size)
+          EQ -> BS.take layout.payloadSize (BS.drop (at + layout.fingerprintSize) bytes) : go (at + size)
           GT -> []
-    fingerprintAt at = fromIntegral (unsafeIndex bytes at) `shiftL` 8 .|. fromIntegral (unsafeIndex bytes (at + 1))
