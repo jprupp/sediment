@@ -40,9 +40,13 @@
 -- the @b@ bits of the bucket: that is why 2 stored bytes do the work of
 -- 5 for 23 bits.
 --
--- The key is taken as it is: keys that are hashes already. A caller whose
--- keys are not spread evenly, or can be chosen by others, gives the
--- index a hash of each key.
+-- The key is taken as it is ('AsIs'): keys that are hashes already. A
+-- caller whose keys are not spread evenly, or can be chosen by others,
+-- has the index hash each key under a secret seed first ('Seeded', with
+-- "Sediment.Seeded"): then nobody can tell which keys share a bucket,
+-- and a key of any length is taken. The seed belongs to the index: the
+-- same seed at the build of a record ('recordOf') and at the lookup
+-- ('candidates').
 --
 -- An index is built whole from its records, in any order ('buildIndex').
 -- The records of an index can be taken back out ('indexRecords'), so a
@@ -51,6 +55,7 @@
 module Sediment.HashIndex
   ( -- * The layout
     HashLayout (..),
+    KeyCut (..),
     bucketBitsFor,
     recordOf,
 
@@ -82,6 +87,7 @@ import Foreign.Marshal.Utils (copyBytes)
 import Foreign.Ptr (Ptr, castPtr, plusPtr)
 import Foreign.Storable (pokeByteOff)
 import Sediment.File (File (..))
+import Sediment.Seeded (Seed, keyed)
 import Sediment.Sort (Layout (Layout), sortRecords)
 import System.IO.Unsafe (unsafePerformIO)
 
@@ -90,8 +96,20 @@ data HashLayout = HashLayout
   { -- | the bits of a key that choose its bucket: 0 to 32
     bucketBits :: !Int,
     -- | the bytes of the payload of each record
-    payloadSize :: !Int
+    payloadSize :: !Int,
+    -- | what is done to a key before it is cut
+    cut :: !KeyCut
   }
+  deriving (Eq, Show)
+
+-- | What is done to a key before its first 8 bytes are cut into a bucket
+-- and a fingerprint.
+data KeyCut
+  = -- | nothing: the key is a hash already, of 8 bytes or more
+    AsIs
+  | -- | the key is hashed under the seed ('Sediment.Seeded.keyed') first,
+    -- and may have any length
+    Seeded !Seed
   deriving (Eq, Show)
 
 -- | The bucket bits for an index of so many records: the fewest for which
@@ -110,14 +128,23 @@ recordSize :: HashLayout -> Int
 recordSize layout = 8 + layout.payloadSize
 
 -- | The record of a key and its payload, as 'buildIndex' takes it: the
--- first 8 bytes of the key, which hold its bucket and its fingerprint,
--- then the payload. A key of fewer than 8 bytes, or a payload of another
--- size than the layout's, is refused.
+-- first 8 bytes of the key, or of its hash for a seeded layout, which
+-- hold its bucket and its fingerprint, then the payload. With 'AsIs', a
+-- key of fewer than 8 bytes is refused. A payload of another size than
+-- the layout's is refused.
 recordOf :: HashLayout -> ByteString -> ByteString -> Either String ByteString
-recordOf layout key payload
-  | BS.length key < 8 = Left "a key of a hash index has fewer than 8 bytes"
-  | BS.length payload /= layout.payloadSize = Left "a payload of a hash index is not of the size of its layout"
-  | otherwise = Right (BS.take 8 key <> payload)
+recordOf layout key payload = do
+  prefix <- cutKey layout key
+  when (BS.length payload /= layout.payloadSize) (Left "a payload of a hash index is not of the size of its layout")
+  pure (prefix <> payload)
+
+-- | The 8 bytes of a key that choose its bucket and its fingerprint.
+cutKey :: HashLayout -> ByteString -> Either String ByteString
+cutKey layout key = case layout.cut of
+  AsIs
+    | BS.length key < 8 -> Left "a key of a hash index has fewer than 8 bytes"
+    | otherwise -> Right (BS.take 8 key)
+  Seeded seed -> Right (keyed seed key)
 
 -- | The first 8 bytes of a key, most significant first.
 prefixOf :: ByteString -> Word64
@@ -232,22 +259,22 @@ data HashIndex = HashIndex
   }
 
 -- | The payloads of the candidates of a key, in the order of the index:
--- one read of its bucket. A key of fewer than 8 bytes, and a file that
--- ends before the bucket, are refused.
+-- one read of its bucket. With 'AsIs', a key of fewer than 8 bytes is
+-- refused. A file that ends before the bucket is refused.
 candidates :: HashIndex -> ByteString -> IO (Either String [ByteString])
-candidates index key
-  | BS.length key < 8 = pure (Left "a key of a hash index has fewer than 8 bytes")
-  | otherwise = do
-      let layout = index.directory.layout
-          prefix = prefixOf key
-          bucket = bucketOf layout prefix
-          start = index.directory.starts VU.! bucket
-          size = index.directory.starts VU.! (bucket + 1) - start
-      bytes <- if size == 0 then pure BS.empty else index.file.range start size
-      pure $
-        if BS.length bytes /= size
-          then Left ("the hash index ends before byte " <> show (start + size))
-          else Right (candidatesIn layout bytes (fingerprintOf layout prefix))
+candidates index key = case cutKey index.directory.layout key of
+  Left failure -> pure (Left failure)
+  Right cutOff -> do
+    let layout = index.directory.layout
+        prefix = prefixOf cutOff
+        bucket = bucketOf layout prefix
+        start = index.directory.starts VU.! bucket
+        size = index.directory.starts VU.! (bucket + 1) - start
+    bytes <- if size == 0 then pure BS.empty else index.file.range start size
+    pure $
+      if BS.length bytes /= size
+        then Left ("the hash index ends before byte " <> show (start + size))
+        else Right (candidatesIn layout bytes (fingerprintOf layout prefix))
 
 -- | The payloads of the records of a bucket whose fingerprint is the one
 -- given. The records are in the order of their fingerprints, so the walk

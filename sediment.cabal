@@ -52,6 +52,7 @@ library
       Sediment.Packed
       Sediment.Parallel
       Sediment.Run
+      Sediment.Seeded
       Sediment.Slots
       Sediment.Sort
       Sediment.Tasks
@@ -99,6 +100,7 @@ test-suite spec
       Sediment.OpenedFiles
       Sediment.ParallelSpec
       Sediment.RunSpec
+      Sediment.SeededSpec
       Sediment.SlotsSpec
       Sediment.SortSpec
       Sediment.TasksSpec

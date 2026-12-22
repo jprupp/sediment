@@ -12,8 +12,9 @@ import Data.List (nub, sort)
 import Sediment.File (bytesFile)
 import Sediment.HashIndex
 import Sediment.Hex (hex)
+import Sediment.Seeded (Seed, seedFromHex)
 import Test.Hspec
-import Test.Hspec.QuickCheck (prop)
+import Test.Hspec.QuickCheck (modifyMaxSuccess, prop)
 import Test.QuickCheck
 
 spec :: Spec
@@ -26,7 +27,7 @@ spec = do
   describe "buildIndex" $ do
     it "groups the records by bucket and sorts them by fingerprint" $ do
       -- 1 bucket bit: keys 80.. go to bucket 1, keys 00.. to bucket 0
-      let layout = HashLayout {bucketBits = 1, payloadSize = 1}
+      let layout = HashLayout {bucketBits = 1, payloadSize = 1, cut = AsIs}
           records = BS.concat [hex "8002000000000000" <> "a", hex "0001000000000000" <> "b", hex "0000800000000000" <> "c"]
       fmap (\(index, directory) -> (index, directoryBytes directory)) (buildIndex layout records)
         `shouldBe` Right
@@ -34,42 +35,77 @@ spec = do
             hex "000000000000000000060000000009"
           )
     it "refuses records that are not whole" $
-      buildIndex (HashLayout 2 4) (BS.replicate 13 0) `shouldSatisfy` isLeft
+      buildIndex (HashLayout 2 4 AsIs) (BS.replicate 13 0) `shouldSatisfy` isLeft
     it "refuses more than 32 bucket bits" $
-      buildIndex (HashLayout 33 4) BS.empty `shouldSatisfy` isLeft
+      buildIndex (HashLayout 33 4 AsIs) BS.empty `shouldSatisfy` isLeft
   describe "candidates" $ do
     prop "finds the payload of every key among its candidates" $ \(Keys keys) bits -> do
-      let layout = HashLayout {bucketBits = bits `mod` 12, payloadSize = 4}
+      let layout = HashLayout {bucketBits = bits `mod` 12, payloadSize = 4, cut = AsIs}
           payloads = [BS.pack [0, 0, 0, fromIntegral n] | n <- [0 .. length keys - 1]]
       Right (index, directory) <- pure (buildIndex layout . BS.concat =<< sequence (zipWith (recordOf layout) keys payloads))
       let hashIndex = HashIndex {directory, file = bytesFile index}
       found <- mapM (candidates hashIndex) keys
       and (zipWith (\payload got -> either (const False) (payload `elem`) got) payloads found) `shouldBe` True
     it "gives no candidate for a key of an empty bucket" $ do
-      let layout = HashLayout {bucketBits = 4, payloadSize = 0}
+      let layout = HashLayout {bucketBits = 4, payloadSize = 0, cut = AsIs}
       Right (index, directory) <- pure (buildIndex layout (hex "1000000000000000"))
       candidates HashIndex {directory, file = bytesFile index} (hex "2000000000000000") `shouldReturn` Right []
     it "refuses a key of fewer than 8 bytes" $ do
-      Right (index, directory) <- pure (buildIndex (HashLayout 0 0) BS.empty)
+      Right (index, directory) <- pure (buildIndex (HashLayout 0 0 AsIs) BS.empty)
       candidates HashIndex {directory, file = bytesFile index} "short" >>= (`shouldSatisfy` isLeft)
     it "refuses an index that ends before its bucket" $ do
-      let layout = HashLayout {bucketBits = 0, payloadSize = 2}
+      let layout = HashLayout {bucketBits = 0, payloadSize = 2, cut = AsIs}
       Right (index, directory) <- pure (buildIndex layout (hex "0000000000000000ffff"))
       candidates HashIndex {directory, file = bytesFile (BS.take 2 index)} (hex "0000000000000000") >>= (`shouldSatisfy` isLeft)
+  describe "a seeded index" $ do
+    modifyMaxSuccess (const 10) $
+      prop "finds the payload of every key it was built with, of any length" $ \(Keys keys) bits -> do
+        let layout = HashLayout {bucketBits = bits `mod` 12, payloadSize = 4, cut = Seeded seedA}
+            payloads = [BS.pack [0, 0, 0, fromIntegral n] | n <- [0 .. length keys - 1]]
+        Right (index, directory) <- pure (buildIndex layout . BS.concat =<< sequence (zipWith (recordOf layout) keys payloads))
+        found <- mapM (candidates HashIndex {directory, file = bytesFile index}) keys
+        and (zipWith (\payload got -> either (const False) (payload `elem`) got) payloads found) `shouldBe` True
+    it "takes a key of fewer than 8 bytes" $ do
+      let layout = HashLayout {bucketBits = 0, payloadSize = 1, cut = Seeded seedA}
+      Right (index, directory) <- pure (buildIndex layout =<< recordOf layout "ab" "x")
+      candidates HashIndex {directory, file = bytesFile index} "ab" `shouldReturn` Right ["x"]
+    it "puts the same keys in other buckets under another seed" $ do
+      let keys = [BS.pack [fromIntegral (n `div` 256), fromIntegral n] | n <- [0 .. 999 :: Int]]
+          payloads = [BS.pack [fromIntegral (n `div` 256), fromIntegral n] | n <- [0 .. 999 :: Int]]
+          build seed = do
+            let layout = HashLayout {bucketBits = 6, payloadSize = 2, cut = Seeded seed}
+            Right (index, directory) <- pure (buildIndex layout . BS.concat =<< sequence (zipWith (recordOf layout) keys payloads))
+            pure (index, directory)
+          hits index directory = do
+            found <- mapM (candidates HashIndex {directory, file = bytesFile index}) keys
+            pure (length [() | (payload, Right got) <- zip payloads found, payload `elem` got])
+      (indexA, directoryA) <- build seedA
+      (_, directoryB) <- build seedB
+      -- a lookup with the seed of another build finds almost nothing
+      let layoutB = HashLayout {bucketBits = 6, payloadSize = 2, cut = Seeded seedB}
+      hitsA <- hits indexA directoryA
+      Right directoryOther <- pure (loadDirectory layoutB (directoryBytes directoryA))
+      hitsB <- hits indexA directoryOther
+      (directoryBytes directoryA /= directoryBytes directoryB, hitsA, hitsB < 20) `shouldBe` (True, 1000, True)
   describe "indexRecords" $
     prop "gives records that build the same index again" $ \(Keys keys) bits -> do
-      let layout = HashLayout {bucketBits = bits `mod` 12, payloadSize = 1}
+      let layout = HashLayout {bucketBits = bits `mod` 12, payloadSize = 1, cut = AsIs}
       Right (index, directory) <- pure (buildIndex layout . BS.concat =<< mapM (\key -> recordOf layout key "x") keys)
       (buildIndex layout =<< indexRecords directory index) `shouldBe` Right (index, directory)
   describe "loadDirectory" $ do
     prop "reads back the bytes of a directory" $ \(Keys keys) bits -> do
-      let layout = HashLayout {bucketBits = bits `mod` 12, payloadSize = 3}
+      let layout = HashLayout {bucketBits = bits `mod` 12, payloadSize = 3, cut = AsIs}
       Right (_, directory) <- pure (buildIndex layout . BS.concat =<< mapM (\key -> recordOf layout key "abc") keys)
       loadDirectory layout (directoryBytes directory) `shouldBe` Right directory
     it "refuses a directory of another count of buckets" $
-      loadDirectory (HashLayout 1 0) (BS.replicate 10 0) `shouldSatisfy` isLeft
+      loadDirectory (HashLayout 1 0 AsIs) (BS.replicate 10 0) `shouldSatisfy` isLeft
     it "refuses a bucket that is not whole records" $
-      loadDirectory (HashLayout 0 1) (hex "00000000000000000004") `shouldSatisfy` isLeft
+      loadDirectory (HashLayout 0 1 AsIs) (hex "00000000000000000004") `shouldSatisfy` isLeft
+
+-- | Two seeds.
+seedA, seedB :: Seed
+seedA = either error id (seedFromHex "000102030405060708090a0b0c0d0e0f")
+seedB = either error id (seedFromHex "ffeeddccbbaa99887766554433221100")
 
 -- | Keys of 8 to 12 bytes, each once.
 newtype Keys = Keys [ByteString]
