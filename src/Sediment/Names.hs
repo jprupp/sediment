@@ -38,14 +38,20 @@ module Sediment.Names
 
     -- * The files that a folder may delete
     isOurs,
+
+    -- * A folder with no manifest
+    tablesOf,
   )
 where
 
+import Control.Monad (filterM)
 import Data.ByteString.Char8 qualified as BC
+import Data.List (sort)
 import Data.Word (Word64)
 import Sediment.Manifest (FileName, fileName)
 import Sediment.Schema (Name)
-import System.FilePath (takeExtension)
+import System.Directory (getFileSize, listDirectory)
+import System.FilePath (takeExtension, (</>))
 
 -- | The name of the manifest in a folder.
 manifestName :: FilePath
@@ -82,6 +88,19 @@ runFiles name generation = (,) <$> named name (dot generation <> ".run") <*> nam
 -- the files that may be deleted when no manifest names them.
 isOurs :: FilePath -> Bool
 isOurs name = takeExtension name `elem` [".arr", ".slt", ".idx", ".dir", ".run", ".keys", ".new"]
+
+-- | The names of the files in a folder that hold records of tables, for a
+-- folder with no manifest: what is there may be a store whose manifest is
+-- lost, or a build that stopped, and nothing says what it is, so the
+-- caller refuses the folder. The files that 'Sediment.Handle.open' makes
+-- before its first manifest hold no record: a crash there leaves empty
+-- files, directories of no bucket and @manifest.new@, which do not count.
+tablesOf :: FilePath -> IO [FilePath]
+tablesOf folder = do
+  names <- listDirectory folder
+  sort <$> filterM (\name -> (> 0) <$> getFileSize (folder </> name)) (filter holdsRecords names)
+  where
+    holdsRecords name = isOurs name && takeExtension name /= ".dir" && name /= manifestName <> ".new"
 
 -- | A generation as the part of a name: @.G@.
 dot :: Word64 -> String

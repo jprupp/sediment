@@ -23,9 +23,13 @@
 --
 -- == Opening
 --
--- 'open' takes @writer.lock@ (@flock@, exclusive, not waiting). A folder
--- with no manifest is made empty: generation 0, a new seed, no step, and
--- an empty file for each table. Otherwise the manifest is read, and a
+-- 'open' takes @writer.lock@ (@flock@, exclusive, not waiting). The
+-- folder is on a file system of the computer itself ("Sediment.Lock"). A
+-- folder with no manifest is made an empty store: generation 0, a new
+-- seed, no step, and an empty file for each table. But if it holds files
+-- of tables with records ('tablesOf'), it is refused and nothing in it is
+-- changed: it may be a store whose manifest is lost, or a build that
+-- stopped. Otherwise the manifest is read, and a
 -- folder of another version, another @keep@ or other tables is refused.
 -- Then the folder is taken back to its manifest, as after a crash in a
 -- fold: each file of slots is cut to its count and its fills that the
@@ -155,9 +159,9 @@ module Sediment.Handle
   )
 where
 
-import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, withMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
 import Control.Concurrent.STM (STM, TVar, atomically, newTVar, newTVarIO, readTVar, readTVarIO, throwSTM, writeTVar)
-import Control.Exception (IOException, bracket, mask_, onException, throwIO, try)
+import Control.Exception (IOException, bracket, finally, mask, mask_, onException, throwIO, try)
 import Control.Monad (forM, forM_, unless, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -180,7 +184,7 @@ import Sediment.Lock qualified as Lock
 import Sediment.Manifest (FileName, fileName, fileNameText)
 import Sediment.Manifest qualified as Lines
 import Sediment.Manifest.Typed (ArrayEntry (..), IndexEntry (..), Manifest (..), RunEntry (..), SlotsEntry (..), Tier (..), decodeManifest, encodeManifest, namedFiles)
-import Sediment.Names (isOurs, lockName, manifestName, undoName)
+import Sediment.Names (isOurs, lockName, manifestName, tablesOf, undoName)
 import Sediment.Recent (Recent, SlotRead (..))
 import Sediment.Recent qualified as Recent
 import Sediment.Run (FirstKeys, Span (..), blockOf, keysEnd, loadKeys)
@@ -292,6 +296,10 @@ data OpenFailure
     LockFailed !FilePath !String
   | -- | the schema or the options cannot be, and why
     BadSchema !String
+  | -- | the folder has no manifest, and holds these files of tables: a
+    -- store that lost its manifest, or a build that stopped. The caller
+    -- deletes them if nothing in them is wanted.
+    NoManifest ![FilePath]
   | -- | the manifest is of another version of the format
     OtherVersion !Int
   | -- | the manifest cannot be read, and why
@@ -306,73 +314,83 @@ data OpenFailure
     BadFiles !String
   deriving (Eq, Show)
 
--- | Opens a folder, made empty if it has no manifest, and takes it back
+-- | Opens a folder, an empty store if it holds no table, and takes it back
 -- to its manifest (the head of the module). The layer is empty, on the
 -- manifest's step ('settled'): the caller pushes the steps above it
--- again.
+-- again. A kill during it lets go of all that it opened.
 open :: FilePath -> Schema -> Options -> IO (Either OpenFailure Sediment)
 open folder schema options = case checkSchema schema options of
   Left why -> pure (Left (BadSchema why))
   Right () ->
     try @IOException (createDirectoryIfMissing True folder) >>= \case
       Left e -> pure (Left (LockFailed (folder </> lockName) (ioeGetErrorString e)))
-      Right () ->
+      Right () -> mask $ \restore ->
         Lock.takeLock (folder </> lockName) >>= \case
           Left (Lock.LockHeld path) -> pure (Left (LockHeld path))
           Left (Lock.LockFailed path why) -> pure (Left (LockFailed path why))
           Right fd -> do
-            result <- openLocked folder schema options fd `onException` closeFd fd
+            result <- openLocked restore folder schema options fd `onException` closeFd fd
             case result of
               Left failure -> closeFd fd >> pure (Left failure)
               Right sediment -> pure (Right sediment)
 
-openLocked :: FilePath -> Schema -> Options -> Fd -> IO (Either OpenFailure Sediment)
-openLocked folder schema options fd = do
-  let path = folder </> manifestName
-  there <- doesFileExist path
-  read' <-
-    if there
-      then
-        decodeManifest <$> BS.readFile path >>= \case
-          Left (Lines.OtherVersion version) -> pure (Left (OtherVersion version))
-          Left (Lines.Malformed why) -> pure (Left (BadManifest why))
-          Right manifest -> pure (Right manifest)
-      else either (Left . BadSchema) Right <$> createEmpty folder schema options
-  case read' >>= \manifest -> matches schema options manifest >> pure manifest of
+-- | The rest of 'open', under its lock and its mask: the work on the
+-- folder is restored, and what it opened is never without an owner.
+openLocked :: (forall a. IO a -> IO a) -> FilePath -> Schema -> Options -> Fd -> IO (Either OpenFailure Sediment)
+openLocked restore folder schema options fd =
+  restore ready >>= \case
     Left failure -> pure (Left failure)
     Right manifest ->
-      recover folder manifest >>= \case
+      openFilesWith restore folder Nothing manifest >>= \case
         Left why -> pure (Left (BadFiles why))
-        Right () ->
-          openFiles folder Nothing manifest >>= \case
-            Left why -> pure (Left (BadFiles why))
-            Right opened -> case Recent.empty schema (floorOf manifest) of
-              Left why -> closeOpened opened >> pure (Left (OtherSchema why))
-              Right layer -> do
-                writer <- newMVar Writer {closed = False, folding = Nothing, stuck = Nothing}
-                upkeep <- newMVar ()
-                published <- newTVarIO (Just Published {opened, layer})
-                pure (Right Sediment {folder, schema, options, lock = fd, writer, upkeep, published})
+        Right opened -> case Recent.empty schema (floorOf manifest) of
+          Left why -> closeOpened opened >> pure (Left (OtherSchema why))
+          Right layer -> do
+            writer <- newMVar Writer {closed = False, folding = Nothing, stuck = Nothing}
+            upkeep <- newMVar ()
+            published <- newTVarIO (Just Published {opened, layer})
+            pure (Right Sediment {folder, schema, options, lock = fd, writer, upkeep, published})
+  where
+    path = folder </> manifestName
+    -- The manifest, with the folder taken back to it
+    ready = do
+      there <- doesFileExist path
+      read' <-
+        if there
+          then
+            decodeManifest <$> BS.readFile path >>= \case
+              Left (Lines.OtherVersion version) -> pure (Left (OtherVersion version))
+              Left (Lines.Malformed why) -> pure (Left (BadManifest why))
+              Right manifest -> pure (Right manifest)
+          else
+            tablesOf folder >>= \case
+              [] -> either (Left . BadSchema) Right <$> createEmpty folder schema options
+              names -> pure (Left (NoManifest names))
+      case read' >>= \manifest -> matches schema options manifest >> pure manifest of
+        Left failure -> pure (Left failure)
+        Right manifest -> either (Left . BadFiles) (const (Right manifest)) <$> recover folder manifest
 
 -- | Lets go of the folder: the handle's view of its files and
 -- @writer.lock@. Views still held stay readable until they are released.
 -- A fold or a join under way ends first: nothing writes the folder once
 -- the lock is let go. A second close does nothing; any other use of a
--- closed handle throws.
+-- closed handle throws. If the system refuses to close a file, it throws
+-- that, with every other file closed, the lock let go and the handle
+-- closed.
 close :: Sediment -> IO ()
-close sediment = mask_ . withMVar sediment.upkeep $ \() -> modifyMVar_ sediment.writer $ \writer ->
-  if writer.closed
-    then pure writer
-    else do
-      shut <- atomically $ do
-        readTVar sediment.published >>= \case
-          Nothing -> pure Nothing
-          Just now -> do
-            writeTVar sediment.published Nothing
-            dropReader now.opened
-      mapM_ closeOpened shut
-      closeFd sediment.lock
-      pure writer {closed = True}
+close sediment = mask_ . withMVar sediment.upkeep $ \() -> do
+  lets <- modifyMVar sediment.writer $ \writer ->
+    if writer.closed
+      then pure (writer, pure ())
+      else do
+        shut <- atomically $ do
+          readTVar sediment.published >>= \case
+            Nothing -> pure Nothing
+            Just now -> do
+              writeTVar sediment.published Nothing
+              dropReader now.opened
+        pure (writer {closed = True}, mapM_ closeOpened shut `finally` closeFd sediment.lock)
+  lets
 
 -- | The settled step: the newest step in the files.
 settled :: Sediment -> IO (Maybe StepId)
@@ -620,11 +638,15 @@ checkHeld view = do
   held <- readTVarIO view.held
   unless held (throwIO (userError "Sediment: a read of a view that was released"))
 
--- | Closes the files, once.
+-- | Closes the files, once: each of them, also when one fails.
 closeOpened :: Opened -> IO ()
 closeOpened opened = do
   first <- atomically $ readTVar opened.shut >>= \was -> writeTVar opened.shut True >> pure (not was)
-  when first (mapM_ closeFd opened.descriptors)
+  when first (closeEach opened.descriptors)
+
+-- | Closes each descriptor, also when one fails, and throws the failure.
+closeEach :: [Fd] -> IO ()
+closeEach = foldr (\fd rest -> closeFd fd `finally` rest) (pure ())
 
 -- | The newest step of a view: of its layer, or the settled one.
 viewStep :: View -> Maybe StepId
@@ -834,14 +856,23 @@ floorOf manifest =
 -- same file and count keeps their directory or table, and only its file
 -- is opened again: a fold reads no table of the tiers that it keeps, such
 -- as the base tiers of mainnet.
+--
+-- A kill during it closes what it opened. The files belong to the caller,
+-- who calls it masked and notes them before it is restored.
 openFiles :: FilePath -> Maybe Opened -> Manifest -> IO (Either String Opened)
-openFiles folder before manifest = do
+openFiles folder before manifest = mask $ \restore -> openFilesWith restore folder before manifest
+
+-- | 'openFiles' under the mask of the caller, with its restore for the
+-- reads.
+openFilesWith :: (forall a. IO a -> IO a) -> FilePath -> Maybe Opened -> Manifest -> IO (Either String Opened)
+openFilesWith restore folder before manifest = do
   descriptors <- newIORef []
   let opening :: (FilePath, Expected) -> IO (File IO)
       opening part =
-        openPart part >>= \case
-          Left (path, why) -> throwIO (userError (path <> ": " <> why))
-          Right (fd, file) -> modifyIORef' descriptors (fd :) >> pure file
+        mask_ $
+          openPart part >>= \case
+            Left (path, why) -> throwIO (userError (path <> ": " <> why))
+            Right (fd, file) -> modifyIORef' descriptors (fd :) >> pure file
       pathOf name = folder </> fileNameText name
       bytesOf records size = fromIntegral records * size
       tiers named = sortOn (\entry -> entry.tier) . filter (\entry -> entry.name == named)
@@ -902,11 +933,10 @@ openFiles folder before manifest = do
               readers,
               shut
             }
-  try @IOException attempt >>= \case
+      closeAll = readIORef descriptors >>= closeEach
+  (try @IOException (restore attempt) `onException` closeAll) >>= \case
     Right opened -> pure (Right opened)
-    Left e -> do
-      readIORef descriptors >>= mapM_ closeFd
-      pure (Left (show e))
+    Left e -> Left (show e) <$ closeAll
   where
     unique = map head' . List.group . sort
     head' = \case

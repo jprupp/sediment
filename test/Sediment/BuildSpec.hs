@@ -28,7 +28,7 @@ import Sediment.Run (FirstKeys, Span (..), blockOf, loadKeys)
 import Sediment.RunRecord (runRecordAt)
 import Sediment.Schema (ArraySpec (..), IndexSpec (..), Name, RunSpec (..), Schema (..), SlotSpec (..), StepId (..))
 import Sediment.Slots (readSlots, slotShape)
-import System.Directory (createDirectory, doesFileExist, listDirectory)
+import System.Directory (createDirectory, doesFileExist, listDirectory, removeFile)
 import System.FilePath ((</>))
 import Test.Hspec
 import Test.Hspec.QuickCheck (modifyMaxSuccess, prop)
@@ -168,15 +168,21 @@ spec = do
       commit builder bare `shouldReturn` Left Finished
     it "refuses a schema with an index of short keys taken as they are" $ withFolder $ \folder ->
       fmap (const ()) <$> create folder Schema {arrays = [], slots = [], indexes = [IndexSpec {name = "plain", keySize = 4, fingerprint = 2, payload = 2, seeded = False}], runs = []} `shouldReturnLeft` isBadSchema
-    it "deletes what a build that stopped left" $ withFolder $ \folder -> do
+    it "refuses what a build that stopped left, changes nothing, and starts once it is deleted" $ withFolder $ \folder -> do
       Right builder <- create folder runOnly
-      (put, _) <- addRun builder "addresses"
+      (put, end) <- addRun builder "addresses"
       put "\0\0\2" "b"
+      end
       abandon builder
       BS.writeFile (folder </> "stale.3.idx") "x"
+      held <- contentsOf folder
+      fmap (const ()) <$> create folder runOnly `shouldReturn` Left (TablesThere ["addresses.0.keys", "addresses.0.run", "stale.3.idx"])
+      contentsOf folder `shouldReturn` held
+      forM_ ["addresses.0.keys", "addresses.0.run", "stale.3.idx"] $ removeFile . (folder </>)
+      -- Files with no record are of no store
+      BS.writeFile (folder </> "old.arr") ""
       Right again <- create folder runOnly
-      doesFileExist (folder </> "stale.3.idx") `shouldReturn` False
-      doesFileExist (folder </> "addresses.0.run") `shouldReturn` False
+      doesFileExist (folder </> "old.arr") `shouldReturn` False
       abandon again
   describe "a seeded index" $
     modifyMaxSuccess (const 10) $
@@ -194,6 +200,10 @@ spec = do
         [index] <- pure manifest.indexes
         found <- lookups folder index (Seeded manifest.seed) padded
         pure (found == replicate (length padded) True)
+
+-- | Every file of a folder with its bytes.
+contentsOf :: FilePath -> IO [(FilePath, ByteString)]
+contentsOf folder = listDirectory folder >>= mapM (\name -> (,) name <$> BS.readFile (folder </> name)) . sort
 
 infix 1 `shouldReturnLeft`
 

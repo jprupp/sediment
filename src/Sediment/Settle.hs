@@ -85,7 +85,7 @@ module Sediment.Settle
 where
 
 import Control.Concurrent.MVar (withMVar)
-import Control.Exception (Exception, IOException, SomeException, finally, fromException, mask, throwIO, try)
+import Control.Exception (Exception, IOException, SomeException, finally, fromException, mask, mask_, throwIO, try)
 import Control.Monad (forM, forM_, unless, when)
 import Data.Bits (shiftL, shiftR, (.|.))
 import Data.ByteString (ByteString)
@@ -264,8 +264,8 @@ writeFiles drive sediment view job committed pending = attempt $ do
   orFail (checkNames old written)
   bytes <- orFail (encodeManifest manifest)
   act drive (Syncs (map (folder </>) written)) (syncTogether folder written)
-  opened <- orFail =<< openFiles folder (Just view.opened) manifest
-  writeIORef pending (Just opened)
+  -- Masked: a kill between the two would lose the open files
+  mask_ $ openFiles folder (Just view.opened) manifest >>= orFail >>= writeIORef pending . Just
   durably drive folder (folder </> manifestName) bytes (writeIORef committed True)
 
 -- | Refuses new files that the manifest before names: the new
@@ -278,13 +278,14 @@ checkNames old written =
 
 -- | Writes a file whole or not at all: to its temporary name, synced,
 -- then renamed over it, with the folder synced. The action runs right
--- after the rename.
+-- after the rename, and no kill comes between the two: it notes that the
+-- file is there.
 durably :: Drive -> FilePath -> FilePath -> ByteString -> IO () -> IO ()
 durably drive folder path bytes renamed = do
   let temporary = temporaryOf path
   act drive (Writes [temporary]) (BS.writeFile temporary bytes)
   act drive (Syncs [temporary]) (syncFile temporary)
-  act drive (Renames temporary path) (renameFile temporary path >> renamed >> syncFolder folder)
+  act drive (Renames temporary path) (mask_ (renameFile temporary path >> renamed) >> syncFolder folder)
 
 -- | Deletes the undo list and the files that the manifest on the drive
 -- does not name.

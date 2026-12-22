@@ -17,8 +17,8 @@
 --
 -- == How a build goes
 --
--- 1. 'create' takes @writer.lock@ of an empty folder, or of one with no
---    manifest, and makes the seed of its seeded indexes.
+-- 1. 'create' takes @writer.lock@ of a folder that holds no table, made
+--    if it is not there, and makes the seed of its seeded indexes.
 -- 2. The caller writes each table, from as many threads as it likes:
 --
 --     * an array or a table of slots: the caller writes the file at
@@ -37,8 +37,11 @@
 --    the commit. No file that the manifest names is left unsynced.
 --
 -- A build that stops before the manifest leaves a folder with no
--- manifest. 'create' deletes what it left; the handle would open such a
--- folder as an empty one. The lock keeps a writer out while a build runs.
+-- manifest. 'create' and the handle both refuse it while it holds records
+-- of tables, and change nothing in it: a store that lost its manifest
+-- looks the same. The caller, who knows that a build stopped there,
+-- deletes the files and builds again. The lock keeps a writer out while a
+-- build runs.
 --
 -- The files are named as in "Sediment.Names": @NAME.arr@, @NAME.slt@,
 -- and generation 0 for the others, @NAME.0.idx@ and @NAME.0.dir@,
@@ -79,7 +82,7 @@ module Sediment.Build
 where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar)
-import Control.Exception (IOException, bracket, finally, onException, try)
+import Control.Exception (IOException, bracket, finally, mask, onException, try)
 import Control.Monad (foldM, forM, forM_, unless, when)
 import Data.Bits (shiftL, shiftR, (.|.))
 import Data.ByteString (ByteString)
@@ -97,7 +100,7 @@ import Sediment.HashIndex (Directory, HashLayout (..), KeyCut (..), bucketBitsFo
 import Sediment.Lock (LockFailure, releaseLock, takeLock)
 import Sediment.Manifest (FileName, fileNameText)
 import Sediment.Manifest.Typed (ArrayEntry (..), IndexEntry (..), Manifest (..), RunEntry (..), SlotsEntry (..), Tier (..), encodeManifest, namedFiles)
-import Sediment.Names (arrayFile, indexFiles, isOurs, lockName, manifestName, runFiles, slotsFile)
+import Sediment.Names (arrayFile, indexFiles, isOurs, lockName, manifestName, runFiles, slotsFile, tablesOf)
 import Sediment.Run (closeRunWriter, keysEnd, openRunWriter, storedKeys, writeRecord)
 import Sediment.RunRecord (runRecord)
 import Sediment.Schema
@@ -136,6 +139,9 @@ data State = State
 data BuildFailure
   = -- | 'create': the folder has a manifest, at this path
     ManifestThere !FilePath
+  | -- | 'create': the folder has no manifest, and holds these files of
+    -- tables: a build that stopped, or a store that lost its manifest
+    TablesThere ![FilePath]
   | -- | 'create': the lock of the folder is held, or cannot be taken
     Locked !LockFailure
   | -- | the schema cannot be, or the manifest cannot be written, and why
@@ -173,38 +179,42 @@ data Finish = Finish
   deriving (Eq, Show)
 
 -- | Starts the build of a folder, made if it is not there: takes its
--- lock and makes a new seed. Refused: a folder with a manifest, a lock
--- that another holds, and a schema that a folder cannot have. The files
--- of tables that a build which stopped left are deleted.
+-- lock and makes a new seed. Refused: a folder with a manifest, one with
+-- files of tables that hold records, a lock that another holds, and a
+-- schema that a folder cannot have. Nothing in a refused folder is
+-- changed, but @writer.lock@ is made if it is not there.
 create :: FilePath -> Schema -> IO (Either BuildFailure Builder)
 create folder schema = case checkSchema schema of
   Left why -> pure (Left (BadSchema why))
   Right () ->
     try @IOException (createDirectoryIfMissing True folder) >>= \case
       Left e -> pure (Left (DriveFailed (show e)))
-      Right () ->
+      Right () -> mask $ \restore ->
         takeLock (folder </> lockName) >>= \case
           Left failure -> pure (Left (Locked failure))
           Right lock ->
-            (locked lock `onException` releaseLock lock) >>= \case
+            (restore (locked lock) `onException` releaseLock lock) >>= \case
               Left failure -> releaseLock lock >> pure (Left failure)
               Right builder -> pure (Right builder)
   where
     locked lock = do
       there <- doesFileExist (folder </> manifestName)
-      if there
-        then pure (Left (ManifestThere (folder </> manifestName)))
-        else do
-          names <- listDirectory folder
-          forM_ (filter isOurs names) (removeIfThere . (folder </>))
-          syncFolder folder
-          seed <- newSeed
-          state <- newMVar State {runsBegun = Map.empty, indexesBegun = Map.empty, failures = [], finished = False}
-          pure (Right Builder {folder, schema, seed, lock, state})
+      tables <- tablesOf folder
+      if
+        | there -> pure (Left (ManifestThere (folder </> manifestName)))
+        | not (null tables) -> pure (Left (TablesThere tables))
+        | otherwise -> do
+            -- Files with no record, of an 'open' that stopped
+            names <- listDirectory folder
+            forM_ (filter isOurs names) (removeIfThere . (folder </>))
+            syncFolder folder
+            seed <- newSeed
+            state <- newMVar State {runsBegun = Map.empty, indexesBegun = Map.empty, failures = [], finished = False}
+            pure (Right Builder {folder, schema, seed, lock, state})
 
 -- | Ends a build with no manifest, and lets the lock go: for a build
--- that stops. The files stay until the next 'create'. Nothing after a
--- 'commit'.
+-- that stops. The files stay: the caller deletes them before the next
+-- 'create' of the folder. Nothing after a 'commit'.
 abandon :: Builder -> IO ()
 abandon builder = do
   wasDone <- modifyMVar builder.state (\state -> pure (state {finished = True}, state.finished))
@@ -458,8 +468,8 @@ driveSyncs = Syncs {syncFiles = syncTogether, writeManifest = writeDurably}
 -- every file that it names and the names of the folder to the drive;
 -- then writes the manifest, of generation 0, whose rename commits the
 -- folder, and syncs the folder. The files of 'pathOf' must be closed
--- before. The lock is let go, whatever the answer: a build that fails
--- starts again with 'create'.
+-- before. The lock is let go, whatever the answer: after a build that
+-- fails, the caller deletes its files and starts again with 'create'.
 commit :: Builder -> Finish -> IO (Either BuildFailure ())
 commit = commitWith driveSyncs
 

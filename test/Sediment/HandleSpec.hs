@@ -50,8 +50,9 @@ import Sediment.Schema
 import Sediment.Seeded (newSeed, seedFromBytes)
 import Sediment.Slots (UndoList (..), encodeUndo)
 import Sediment.Written
-import System.Directory (doesFileExist, getFileSize, listDirectory)
+import System.Directory (doesFileExist, getFileSize, listDirectory, removeFile)
 import System.FilePath ((</>))
+import System.Posix.IO (closeFd)
 import Test.Hspec
 import Test.Hspec.QuickCheck (modifyMaxSuccess, prop)
 import Test.QuickCheck
@@ -96,6 +97,42 @@ spec = do
       refusal folder (withIndex index {seeded = False}) options `shouldReturn'` isBadSchema
       refusal folder schema options {foldEvery = 0} `shouldReturn'` isBadSchema
       listDirectory folder `shouldReturn` []
+    it "refuses a folder with tables and no manifest, and changes nothing in it" $ withFolder $ \folder -> do
+      seed <- newSeed
+      _ <- writeFolder folder schema options.keep seed baseContents
+      removeFile (folder </> "manifest")
+      BS.writeFile (folder </> "undo") "an undo list"
+      BS.writeFile (folder </> "writer.lock") ""
+      let contentsOf = listDirectory folder >>= mapM (\name -> (,) name <$> BS.readFile (folder </> name)) . sort
+      held <- contentsOf
+      refusal folder schema options `shouldReturn'` \case
+        Just (NoManifest names) -> "blk.arr" `elem` names && "sp.slt" `elem` names && "ids.0.idx" `elem` names
+        _ -> False
+      contentsOf `shouldReturn` held
+    it "refuses it for one file of any table with a record" $
+      forM_ ["blk.arr", "sp.slt", "ids.4.idx", "last.4.run", "last.4.keys", "ids.0.idx.3.new"] $ \name -> withFolder $ \folder -> do
+        BS.writeFile (folder </> name) "x"
+        refusal folder schema options `shouldReturn` Just (NoManifest [name])
+        BS.readFile (folder </> name) `shouldReturn` "x"
+        sort <$> listDirectory folder `shouldReturn` sort [name, "writer.lock"]
+    it "makes the folder that a crash stopped it from making, at each file" $ withFolder $ \made -> do
+      withOpen made schema options (const (pure ()))
+      names <- filter (`notElem` ["manifest", "writer.lock"]) . sort <$> listDirectory made
+      forM_ [0 .. length names] $ \n -> withFolder $ \folder -> do
+        forM_ (take n names) $ \name -> BS.readFile (made </> name) >>= BS.writeFile (folder </> name)
+        when (n == length names) (BS.writeFile (folder </> "manifest.new") "half a mani")
+        withOpen folder schema options $ \sediment -> settled sediment `shouldReturn` Nothing
+        doesFileExist (folder </> "manifest.new") `shouldReturn` False
+    it "is closed, with its files closed, when the system refuses to close one" $ withFolder $ \folder -> do
+      Right sediment <- open folder schema options
+      now <- publishedNow sediment
+      -- The lock closed behind the handle: its close fails
+      closeFd sediment.lock
+      close sediment `shouldThrow` anyIOException
+      readTVarIO now.opened.shut `shouldReturn` True
+      close sediment
+      current sediment `shouldThrow'` "Sediment: the handle is closed"
+      withOpen folder schema options (const (pure ()))
     it "takes the folder back to its manifest" $ withFolder $ \folder -> do
       seed <- newSeed
       _ <- writeFolder folder schema options.keep seed baseContents
@@ -347,6 +384,10 @@ withOpen folder schema' options' =
 
 withCurrent :: Sediment -> (View -> IO a) -> IO a
 withCurrent sediment = bracket (current sediment) release
+
+-- | An action whose view is never used throws this error.
+shouldThrow' :: IO a -> String -> Expectation
+shouldThrow' action why = action `shouldThrow` (== userError why)
 
 -- | The refusal of an open, or 'Nothing' when it opened.
 refusal :: FilePath -> Schema -> Options -> IO (Maybe OpenFailure)
