@@ -62,6 +62,7 @@ library
       Sediment.RunRecord
       Sediment.Schema
       Sediment.Seeded
+      Sediment.Settle
       Sediment.Slots
       Sediment.Sort
       Sediment.Tasks
@@ -114,6 +115,7 @@ test-suite spec
       Sediment.RecentSpec
       Sediment.RunSpec
       Sediment.SeededSpec
+      Sediment.SettleSpec
       Sediment.SlotsSpec
       Sediment.SortSpec
       Sediment.TasksSpec

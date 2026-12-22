@@ -66,9 +66,10 @@ module Sediment.HashIndex
     buildPart,
     directoryOf,
     indexRecords,
+    bucketRecords,
 
     -- * Lookups
-    Directory,
+    Directory (..),
     loadDirectory,
     directoryBytes,
     indexSize,
@@ -238,17 +239,27 @@ directoryOf layout counts = do
 -- each key past its fingerprint as zeros: an index built again from them
 -- is the same index.
 indexRecords :: Directory -> ByteString -> Either String ByteString
-indexRecords directory index = do
-  unless (BS.length index == indexSize directory) (Left "the hash index does not end where its directory says")
+indexRecords directory = bucketRecords directory 0 (bucketCount directory.layout)
+
+-- | The records of the buckets of an index from a first one to before a
+-- last one, as 'indexRecords' gives them, from the bytes of these buckets
+-- alone: so an index that does not fit in memory is read part by part.
+-- Refused: buckets outside the layout, and bytes that are not those that
+-- the directory gives the buckets.
+bucketRecords :: Directory -> Int -> Int -> ByteString -> Either String ByteString
+bucketRecords directory from to bytes = do
   let layout = directory.layout
-      count = BS.length index `div` storedSize layout
-      bucketsOf = VU.concatMap (\bucket -> VU.replicate (span' bucket) bucket) (VU.enumFromN 0 (bucketCount layout))
-      span' bucket = (directory.starts VU.! (bucket + 1) - directory.starts VU.! bucket) `div` storedSize layout
+  unless (0 <= from && from <= to && to <= bucketCount layout) (Left "the buckets of a part of a hash index are not inside its layout")
+  let base = directory.starts VU.! from
+  unless (BS.length bytes == directory.starts VU.! to - base) (Left "the hash index does not end where its directory says")
+  let count = BS.length bytes `div` storedSize layout
+      spanOf bucket = (directory.starts VU.! (bucket + 1) - directory.starts VU.! bucket) `div` storedSize layout
+      bucketsOf = VU.concatMap (\bucket -> VU.replicate (spanOf bucket) bucket) (VU.enumFromN from (to - from))
   pure . unsafeCreate (count * recordSize layout) $ \out ->
-    unsafeUseAsCString index $ \input ->
+    unsafeUseAsCString bytes $ \input ->
       forM_ [0 .. count - 1] $ \i -> do
         let at = i * storedSize layout
-            fingerprint = fromIntegral (unsafeIndex index at) `shiftL` 8 .|. fromIntegral (unsafeIndex index (at + 1)) :: Word64
+            fingerprint = fromIntegral (unsafeIndex bytes at) `shiftL` 8 .|. fromIntegral (unsafeIndex bytes (at + 1)) :: Word64
             bucket = fromIntegral (bucketsOf VU.! i) :: Word64
             prefix
               | layout.bucketBits == 0 = fingerprint `shiftL` 48

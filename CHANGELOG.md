@@ -53,6 +53,13 @@ and this project adheres to the
   (the undo list, the counts, the files that no manifest names); `push` and
   `rollback` publish a new view in one swap; `current` and `release` count the
   views of a manifest's files, which close with the last one; reads over the
-  files and the layer through tables checked once by name. `maintain` answers
-  `Idle` until the fold comes. `Sediment.RunRecord` writes and reads the
-  records of a sorted run.
+  files and the layer through tables checked once by name. `Sediment.RunRecord`
+  writes and reads the records of a sorted run.
+- `Sediment.Settle`: `maintain` folds the oldest steps of the layer to the
+  files once it holds `keep + foldEvery`, down to `keep` (undo list, arrays and
+  new slots, fills, new recent tiers, each synced, then the manifest's rename),
+  else joins the recent tier of one table that passes `joinAbove` into its
+  base, dropping the keys that are gone. Pushes and rollbacks go on during it;
+  a rollback below a running fold is `TooDeep`; `close` waits for it. A read
+  combines a run key's values from an empty value, so a key that is not there
+  is one that is gone.

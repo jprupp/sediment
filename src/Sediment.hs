@@ -69,10 +69,4 @@ where
 
 import Sediment.Handle
 import Sediment.Schema
-
--- | Writes the oldest steps of the layer to the files when a fold is
--- due, or joins a recent tier that has grown too large. This version has
--- no fold yet: it always answers 'Idle', and the layer holds every step
--- since the settled one. The fold comes in @Sediment.Settle@.
-maintain :: Sediment -> IO (Either FoldFailure Maintained)
-maintain _ = pure (Right Idle)
+import Sediment.Settle (maintain)

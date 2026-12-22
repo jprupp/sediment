@@ -1,0 +1,631 @@
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE OverloadedRecordDot #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE NoFieldSelectors #-}
+
+-- |
+-- Module      : Sediment.Settle
+-- Copyright   : (c) JP Rupp
+-- License     : MIT
+-- Stability   : experimental
+-- Portability : POSIX
+--
+-- The upkeep of an open folder: the fold, which writes the oldest steps
+-- of the layer to the files, and the join, which merges the recent tier
+-- of a table into its base tier. 'maintain' does one of them, when it is
+-- due.
+--
+-- == When
+--
+-- A fold is due when the layer holds @keep + foldEvery@ steps: it writes
+-- the oldest, so that @keep@ steps stay. Otherwise a join is due for the
+-- first index or run, in the order of the manifest, whose recent tier
+-- holds more than @joinAbove@ bytes. A join runs after a fold, never
+-- beside it: one call does one of them.
+--
+-- == How
+--
+-- One call holds the handle's @upkeep@ lock from start to end, so a
+-- second call and 'Sediment.Handle.close' wait for it. It takes the
+-- writer three times, briefly, and pushes and rollbacks go on between:
+--
+-- 1. The plan, under the writer: what is due, and a view of the files
+--    and the layer, retained until the end. For a fold, the newest step
+--    that it writes: a rollback below it is @TooDeep@ from now on.
+-- 2. The files, without the writer. A folder that an earlier fold left
+--    with an undo list is first taken back to its manifest
+--    ('Sediment.Handle.recover'). A fold then (1) writes the undo list
+--    of its fills, whole, to the drive; (2) appends to the arrays and
+--    grows the slots, each synced; (3) fills slots in place, then syncs
+--    them; (4) writes the new recent tier of each run and index that the
+--    steps touch, then syncs them and the folder. A join writes the new
+--    base tier of one table, and syncs it. Both then open the new files,
+--    and (5) write the new manifest, of the next generation, to
+--    @manifest.new@, sync it, rename it to @manifest@ and sync the
+--    folder: the rename is the commit.
+-- 3. The swap, under the writer: the new files, with the layer published
+--    now less the steps folded, in one step ('Sediment.Handle.publish').
+--    Then (6) the undo list and the files that the new manifest does not
+--    name are deleted. A view that holds the old files reads them until
+--    it lets go: a deleted file stays readable through its descriptor.
+--
+-- A failure before the commit leaves the old manifest and its files: the
+-- call gives it as a t'FoldFailure', and the next call tries again, from
+-- the files that the manifest names. After the commit, the new files are
+-- published whatever happens; a failure of the deletes is left to the
+-- next call or to the next 'Sediment.Handle.open'.
+--
+-- == The tiers
+--
+-- A run's recent tier holds one record for each key: its value is the
+-- values of the tier before and of the steps, combined with the run's
+-- @combine@, older first. An empty value stays: it hides the key in the
+-- base. The join combines the base value and the recent value of each
+-- key, and drops the keys that are gone: those whose values, combined
+-- from an empty value as a read does, give an empty value.
+--
+-- An index tier is rebuilt from the records of the tiers before and the
+-- new entries. A record keeps only the bits of its key that its bucket
+-- and its fingerprint need, so a tier is rebuilt with at most the bucket
+-- bits of the tier that it comes from: a recent tier keeps its bits, a
+-- new recent tier takes those of the base or those of its count,
+-- whichever are more, and a join takes the fewer of the two tiers'.
+module Sediment.Settle
+  ( -- * Upkeep
+    maintain,
+
+    -- * For tests
+    Drive (..),
+    Effect (..),
+    realDrive,
+    maintainWith,
+  )
+where
+
+import Control.Concurrent.MVar (withMVar)
+import Control.Exception (Exception, IOException, SomeException, finally, fromException, mask, throwIO, try)
+import Control.Monad (forM, forM_, unless, when)
+import Data.Bits (shiftL, shiftR, (.|.))
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as BC
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.List qualified as List
+import Data.Map.Strict qualified as Map
+import Data.Maybe (listToMaybe)
+import Data.Vector.Unboxed qualified as VU
+import Data.Word (Word64)
+import GHC.Records (HasField)
+import Sediment.Array (replaceEnd)
+import Sediment.Drive (removeDurably, syncFile, syncFolder, syncTogether, temporaryOf)
+import Sediment.File (File (..))
+import Sediment.Fold (removeUnnamed, writeRecent)
+import Sediment.Handle hiding (count)
+import Sediment.HashIndex (Directory (..), HashIndex (..), HashLayout (..), KeyCut (..), bucketBitsFor, bucketRecords, buildPart, directoryBytes, directoryOf, indexSize, recordOf)
+import Sediment.Manifest (FileName, fileNameText)
+import Sediment.Manifest.Typed (ArrayEntry (..), IndexEntry (..), Manifest (..), RunEntry (..), SlotsEntry (..), Tier (..), decodeManifest, encodeManifest, namedFiles)
+import Sediment.Names (indexFiles, runFiles)
+import Sediment.Recent (Floor (..), Taken (..), held, takeOldest)
+import Sediment.Run (FirstKeys, addRecord, collect, firstKeys, keysEnd, noRecords, sortedStream, storedKeys)
+import Sediment.RunRecord (runRecord, runRecordAt, runRecordSize)
+import Sediment.Schema
+import Sediment.Slots (FillStep (..), TableFills (..), encodeUndo, fillSteps, growSlots, runFillStep, slotShape)
+import System.Directory (doesFileExist, renameFile)
+import System.FilePath ((</>))
+import System.IO (IOMode (WriteMode), withBinaryFile)
+
+-- * The drive
+
+-- | What a fold or a join does to the folder, one effect at a time, as
+-- its drive sees it.
+data Effect
+  = -- | writes these files, not yet to the drive
+    Writes [FilePath]
+  | -- | writes these files and has the system write them to the drive
+    WritesSynced [FilePath]
+  | -- | has the system write these files, and the folder, to the drive
+    Syncs [FilePath]
+  | -- | renames a file over another, then syncs the folder
+    Renames FilePath FilePath
+  | -- | deletes these files
+    Removes [FilePath]
+  deriving (Eq, Show)
+
+-- | How a fold or a join touches the folder: each effect goes through
+-- @perform@, which a test uses to stop it, as a crash would; and the
+-- bytes of a part of a tier that it rewrites at a time.
+data Drive = Drive
+  { perform :: forall a. Effect -> IO a -> IO a,
+    partSize :: Int
+  }
+
+-- | Does an effect through a drive.
+act :: Drive -> Effect -> IO a -> IO a
+act Drive {perform} = perform
+
+-- | The drive of 'maintain': each effect as it is, and parts of 16 MiB.
+realDrive :: Drive
+realDrive = Drive {perform = \_ action -> action, partSize = 16 * 1024 * 1024}
+
+-- * Upkeep
+
+-- | Does what is due: a fold, else a join, else nothing (the head of the
+-- module). A failure before the commit is given, and leaves the folder
+-- as its manifest says. Throws on a closed handle.
+maintain :: Sediment -> IO (Either FoldFailure Maintained)
+maintain = maintainWith realDrive
+
+-- | What is due.
+data Job
+  = -- | so many of the oldest steps, and what they hold
+    FoldJob !Int !Taken
+  | -- | the index of a name
+    JoinIndex !Name
+  | -- | the run of a name
+    JoinRun !Name
+
+-- | 'maintain' with a drive.
+maintainWith :: Drive -> Sediment -> IO (Either FoldFailure Maintained)
+maintainWith drive sediment = withMVar sediment.upkeep $ \() -> mask $ \restore -> do
+  due <- withWriter sediment (plan sediment)
+  case due of
+    Left failure -> pure (Left failure)
+    Right Nothing -> pure (Right Idle)
+    Right (Just (view, job)) -> (`finally` release view) $ do
+      committed <- newIORef False
+      pending <- newIORef Nothing
+      outcome <- try @SomeException (restore (writeFiles drive sediment view job committed pending))
+      done <- readIORef committed
+      if not done
+        then do
+          abandon pending
+          case outcome of
+            Right (Left why) -> pure (Left (FoldFailure why))
+            Right (Right ()) -> pure (Left (FoldFailure "the fold ended before its commit"))
+            Left e -> throwIO e
+        else do
+          -- Committed: the new files are published, whatever came after
+          -- the rename
+          swapped <- readIORef pending >>= maybe (pure (Left "the new files were not opened")) (swap job)
+          case (swapped, outcome) of
+            (Left why, _) -> pure (Left (FoldFailure why))
+            (Right maintained, Right (Right ())) -> do
+              _ <- try @IOException (cleanUp drive sediment.folder)
+              pure (Right maintained)
+            (Right _, Right (Left why)) -> pure (Left (FoldFailure ("committed and published, then: " <> why)))
+            (Right _, Left e) -> throwIO e
+  where
+    -- Before the commit: the new files close, and rollbacks are free
+    abandon pending = do
+      readIORef pending >>= mapM_ closeOpened
+      withWriter sediment $ \writer -> pure (writer {folding = Nothing}, ())
+    swap job new = withWriter sediment $ \writer -> do
+      now <- publishedNow sediment
+      case job of
+        FoldJob n taken -> case takeOldest n now.layer of
+          Just (again, rest)
+            | again.steps == taken.steps -> do
+                publish sediment writer Published {opened = new, layer = rest}
+                pure (writer {folding = Nothing}, Right (Folded n))
+          _ -> do
+            let why = "the layer no longer holds the steps that the fold wrote"
+            closeOpened new
+            pure (writer {stuck = Just why}, Left why)
+        JoinIndex name -> joined writer now new name
+        JoinRun name -> joined writer now new name
+    joined writer now new name = do
+      publish sediment writer Published {opened = new, layer = now.layer}
+      pure (writer, Right (Joined name))
+
+-- | What is due, under the writer, and a view of what is published now,
+-- retained; for a fold, its newest step goes in @folding@.
+plan :: Sediment -> Writer -> IO (Writer, Either FoldFailure (Maybe (View, Job)))
+plan sediment writer = case writer.stuck of
+  Just why -> pure (writer, Left (FoldFailure ("the files are ahead of the handle; open the folder again: " <> why)))
+  Nothing -> do
+    now <- publishedNow sediment
+    let options = sediment.options
+        steps = held now.layer
+    if steps >= options.keep + options.foldEvery
+      then case takeOldest (steps - options.keep) now.layer of
+        Nothing -> pure (writer, Left (FoldFailure "the layer gave no steps to fold"))
+        Just (taken, _) -> do
+          view <- current sediment
+          pure (writer {folding = taken.to.step}, Right (Just (view, FoldJob (steps - options.keep) taken)))
+      else case joinDue options.joinAbove now.opened.manifest of
+        Nothing -> pure (writer, Right Nothing)
+        Just job -> do
+          view <- current sediment
+          pure (writer, Right (Just (view, job)))
+
+-- | The first table whose recent tier holds more bytes than so many.
+joinDue :: (Integral a) => a -> Manifest -> Maybe Job
+joinDue above manifest =
+  listToMaybe $
+    [JoinIndex entry.name | entry <- manifest.indexes, entry.tier == Recent, toInteger entry.count * toInteger (2 + entry.payload) > toInteger above]
+      <> [JoinRun entry.name | entry <- manifest.runs, entry.tier == Recent, toInteger entry.count > toInteger above]
+
+-- | Writes the files of a job, up to the commit, and opens them: the new
+-- files go in @pending@ once open, and @committed@ is set at the rename.
+writeFiles :: Drive -> Sediment -> View -> Job -> IORef Bool -> IORef (Maybe Opened) -> IO (Either String ())
+writeFiles drive sediment view job committed pending = attempt $ do
+  let folder = sediment.folder
+      old = view.opened.manifest
+  there <- doesFileExist (folder </> undoName)
+  when there $
+    recover folder old >>= orFail . either (Left . ("the undo list of an earlier fold: " <>)) Right
+  (manifest, written) <-
+    orFail =<< case job of
+      FoldJob _ fold -> foldFiles drive sediment view fold
+      JoinIndex name -> joinIndex drive sediment view name
+      JoinRun name -> joinRun drive sediment view name
+  orFail (checkNames old written)
+  bytes <- orFail (encodeManifest manifest)
+  act drive (Syncs (map (folder </>) written)) (syncTogether folder written)
+  opened <- orFail =<< openFiles folder (Just view.opened) manifest
+  writeIORef pending (Just opened)
+  durably drive folder (folder </> manifestName) bytes (writeIORef committed True)
+
+-- | Refuses new files that the manifest before names: the new
+-- generation is above every generation that it names.
+checkNames :: Manifest -> [FilePath] -> Either String ()
+checkNames old written =
+  case [name | name <- written, name `elem` map fileNameText (namedFiles old)] of
+    name : _ -> Left ("the fold would write " <> name <> ", which the manifest before names")
+    [] -> Right ()
+
+-- | Writes a file whole or not at all: to its temporary name, synced,
+-- then renamed over it, with the folder synced. The action runs right
+-- after the rename.
+durably :: Drive -> FilePath -> FilePath -> ByteString -> IO () -> IO ()
+durably drive folder path bytes renamed = do
+  let temporary = temporaryOf path
+  act drive (Writes [temporary]) (BS.writeFile temporary bytes)
+  act drive (Syncs [temporary]) (syncFile temporary)
+  act drive (Renames temporary path) (renameFile temporary path >> renamed >> syncFolder folder)
+
+-- | Deletes the undo list and the files that the manifest on the drive
+-- does not name.
+cleanUp :: Drive -> FilePath -> IO ()
+cleanUp drive folder = do
+  let undo = folder </> undoName
+  manifest <- BS.readFile (folder </> manifestName) >>= either (throwIO . userError . show) pure . decodeManifest
+  let names = map fileNameText (namedFiles manifest)
+  there <- doesFileExist undo
+  when there (act drive (Removes [undo]) (removeDurably undo))
+  act drive (Removes []) (removeUnnamed folder isOurs (pure (Just names)) names)
+
+-- * The fold
+
+-- | The files of a fold, up to its manifest: the new manifest, and the
+-- names of the new tiers, which are still to be synced.
+foldFiles :: Drive -> Sediment -> View -> Taken -> IO (Either String (Manifest, [FilePath]))
+foldFiles drive sediment view taken = do
+  let folder = sediment.folder
+      old = view.opened.manifest
+      generation = old.generation + 1
+      pathOf name = folder </> fileNameText name
+      fillsOf name = Map.findWithDefault [] name taken.fills
+  attempt $ do
+    tables <- forM old.slots $ \entry -> do
+      shape <- orFail (slotShape entry.recordSize entry.stampSize)
+      pure TableFills {name = entry.name, path = pathOf entry.file, shape, bound = entry.bound, fills = fillsOf entry.name}
+    steps <- orFail (fillSteps (folder </> undoName) generation tables)
+    -- (1) the undo list
+    forM_ [undo | WriteUndo _ undo <- steps] $ \undo -> durably drive folder (folder </> undoName) (encodeUndo undo) (pure ())
+    -- (2) the arrays and the new slots
+    arrays <- forM old.arrays $ \entry -> do
+      let bytes = Map.findWithDefault BS.empty entry.name taken.appended
+          count = Map.findWithDefault entry.count entry.name taken.to.counts
+      when (fromIntegral (count - entry.count) * entry.recordSize /= BS.length bytes) . orFail . Left $
+        "the array " <> BC.unpack entry.name <> " is given bytes that are not its new records"
+      unless (BS.null bytes) $
+        act drive (WritesSynced [pathOf entry.file]) (replaceEnd (pathOf entry.file) (fromIntegral entry.count * entry.recordSize) bytes)
+      pure ArrayEntry {name = entry.name, file = entry.file, recordSize = entry.recordSize, count}
+    slots <- forM (zip old.slots tables) $ \(entry, table) -> do
+      let count = Map.findWithDefault entry.count entry.name taken.to.slotCounts
+          bound = Map.findWithDefault entry.bound entry.name taken.to.bounds
+      when (count < entry.count) . orFail . Left $ "the slots " <> BC.unpack entry.name <> " would shrink"
+      when (count > entry.count) $
+        act drive (WritesSynced [table.path]) (growSlots table.path table.shape entry.count (count - entry.count)) >>= orFail
+      pure SlotsEntry {name = entry.name, file = entry.file, recordSize = entry.recordSize, stampSize = entry.stampSize, count, bound}
+    -- (3) the fills, then their sync
+    forM_ steps $ \case
+      WriteUndo _ _ -> pure ()
+      step@(Fill path _ _) -> act drive (Writes [path]) (runFillStep step)
+      Sync paths -> unless (null paths) (act drive (Syncs paths) (mapM_ syncFile paths))
+    -- (4) the recent tiers
+    (indexes, indexFiles') <- fmap unzip . forM (tableNames [entry.name | entry <- old.indexes]) $ \name ->
+      case Map.findWithDefault [] name taken.entries of
+        [] -> pure (entriesOf name old.indexes, [])
+        entries -> do
+          let tiers' = tiersOf name old.indexes view.opened.indexes
+          (entry, written) <- foldIndex drive folder old generation name tiers' entries
+          pure (keepBase name old.indexes <> [entry], written)
+    (runs, runFiles') <- fmap unzip . forM (tableNames [entry.name | entry <- old.runs]) $ \name ->
+      case Map.findWithDefault [] name taken.records of
+        [] -> pure (entriesOf name old.runs, [])
+        records -> do
+          spec <- runSpecOf sediment name
+          let tiers' = tiersOf name old.runs view.opened.runs
+              before = [(entry, file) | (entry, file) <- tiers', entry.tier == Recent]
+          (files, table) <- writeRun drive folder generation name spec (listToMaybe before) records False
+          pure (keepBase name old.runs <> [runEntry name Recent spec files table], [fileNameText (fst files), fileNameText (snd files)])
+    let manifest =
+          Manifest
+            { generation,
+              seed = old.seed,
+              keep = old.keep,
+              step = (\stepId -> (stepId.height, stepId.hash)) <$> taken.to.step,
+              arrays,
+              slots,
+              indexes = concat indexes,
+              runs = concat runs,
+              tags = Map.toList (Map.union taken.tags (Map.fromList old.tags))
+            }
+    pure (manifest, concat indexFiles' <> concat runFiles')
+  where
+    keepBase name = filter (\entry -> entry.name == name && entry.tier == Base)
+
+-- | The new recent tier of an index from its recent tier before, if any,
+-- and the entries of a fold: its entry and the names of its files.
+foldIndex :: Drive -> FilePath -> Manifest -> Word64 -> Name -> [(IndexEntry, HashIndex)] -> [(ByteString, ByteString)] -> IO (IndexEntry, [FilePath])
+foldIndex drive folder old generation name tiers' entries = do
+  let base = [(entry, index) | (entry, index) <- tiers', entry.tier == Base]
+      recent = [(entry, index) | (entry, index) <- tiers', entry.tier == Recent, entry.count > 0]
+      template = case tiers' of
+        (entry, _) : _ -> entry
+        [] -> error "Sediment: an index with no base tier"
+      added = length entries
+      bits = case recent of
+        (entry, _) : _ -> entry.bucketBits
+        [] -> maximum (bucketBitsFor added : [entry.bucketBits | (entry, _) <- base, entry.count > 0])
+      layout = HashLayout {bucketBits = bits, payloadSize = template.payload, cut = if template.seeded then Seeded old.seed else AsIs}
+  records <- orFail (mapM (uncurry (recordOf layout)) entries)
+  (file, directory) <- orFail (indexFiles name generation)
+  count <- writeIndex drive folder file directory layout (map snd recent) records
+  pure
+    ( IndexEntry {name, tier = Recent, file, directory, bucketBits = bits, fingerprint = template.fingerprint, payload = template.payload, count, seeded = template.seeded},
+      [fileNameText file, fileNameText directory]
+    )
+
+-- * The join
+
+-- | The files of the join of an index: the new manifest, and the names
+-- of the new base tier.
+joinIndex :: Drive -> Sediment -> View -> Name -> IO (Either String (Manifest, [FilePath]))
+joinIndex drive sediment view name = attempt $ do
+  let old = view.opened.manifest
+      generation = old.generation + 1
+      tiers' = tiersOf name old.indexes view.opened.indexes
+      sources = [(entry, index) | (entry, index) <- tiers', entry.count > 0]
+      template = case tiers' of
+        (entry, _) : _ -> entry
+        [] -> error "Sediment: an index with no base tier"
+      bits = case sources of
+        [] -> 0
+        _ -> minimum [entry.bucketBits | (entry, _) <- sources]
+      layout = HashLayout {bucketBits = bits, payloadSize = template.payload, cut = if template.seeded then Seeded old.seed else AsIs}
+  (file, directory) <- orFail (indexFiles name generation)
+  count <- writeIndex drive sediment.folder file directory layout (map snd sources) []
+  let entry = IndexEntry {name, tier = Base, file, directory, bucketBits = bits, fingerprint = template.fingerprint, payload = template.payload, count, seeded = template.seeded}
+      indexes = concat [if other == name then [entry] else entriesOf other old.indexes | other <- tableNames [e.name | e <- old.indexes]]
+  pure (retabled old generation indexes old.runs, [fileNameText file, fileNameText directory])
+
+-- | The files of the join of a run: the new manifest, and the names of
+-- the new base tier.
+joinRun :: Drive -> Sediment -> View -> Name -> IO (Either String (Manifest, [FilePath]))
+joinRun drive sediment view name = attempt $ do
+  let old = view.opened.manifest
+      generation = old.generation + 1
+      tiers' = tiersOf name old.runs view.opened.runs
+  spec <- runSpecOf sediment name
+  base <- case [tier | tier@(entry, _) <- tiers', entry.tier == Base] of
+    tier : _ -> pure tier
+    [] -> orFail (Left ("the run " <> BC.unpack name <> " has no base tier"))
+  records <- fmap concat . forM [file | (entry, file) <- tiers', entry.tier == Recent] $ \run -> do
+    let size = keysEnd run.keys
+    bytes <- if size == 0 then pure BS.empty else run.file.range 0 size
+    when (BS.length bytes /= size) (orFail (Left ("the recent tier of the run " <> BC.unpack name <> " ends before its table says")))
+    orFail (decodeRecords spec.keySize bytes)
+  (files, table) <- writeRun drive sediment.folder generation name spec (Just base) records True
+  let entry = runEntry name Base spec files table
+      runs = concat [if other == name then [entry] else entriesOf other old.runs | other <- tableNames [e.name | e <- old.runs]]
+  pure (retabled old generation old.indexes runs, [fileNameText (fst files), fileNameText (snd files)])
+
+-- | A manifest of a join: the one before, of a new generation, with new
+-- tiers.
+retabled :: Manifest -> Word64 -> [IndexEntry] -> [RunEntry] -> Manifest
+retabled old generation indexes runs =
+  Manifest
+    { generation,
+      seed = old.seed,
+      keep = old.keep,
+      step = old.step,
+      arrays = old.arrays,
+      slots = old.slots,
+      indexes,
+      runs,
+      tags = old.tags
+    }
+
+-- * Runs
+
+-- | Writes a tier of a run: the tier before, if any, with records put in,
+-- each key's values combined, older first; the keys whose value is empty
+-- dropped when asked (a join), else kept. The tier before is read and
+-- written by parts ('Sediment.Fold.writeRecent'); a part with no record
+-- put in is copied as it is. Gives the files and the table of the tier.
+writeRun ::
+  Drive ->
+  FilePath ->
+  Word64 ->
+  Name ->
+  RunSpec ->
+  Maybe (RunEntry, RunFile) ->
+  [(ByteString, ByteString)] ->
+  Bool ->
+  IO ((FileName, FileName), FirstKeys)
+writeRun drive folder generation name spec before records dropGone = do
+  (file, keys) <- orFail (runFiles name generation)
+  let path = folder </> fileNameText file
+      keysPath = folder </> fileNameText keys
+  table <- act drive (Writes [path, keysPath]) $ do
+    reader <- forM before $ \(_, run) -> do
+      at <- newIORef 0
+      let next size = do
+            from <- readIORef at
+            bytes <- if size == 0 then pure BS.empty else run.file.range from size
+            writeIORef at (from + BS.length bytes)
+            pure bytes
+      pure (run.keys, next)
+    result <- withBinaryFile path WriteMode $ \handle ->
+      writeRecent (BS.hPut handle) spec.keySize drive.partSize reader $ \cuts ->
+        map (rewritePart spec dropGone) (cutRecords cuts records)
+    table <- orFail result
+    BS.writeFile keysPath (storedKeys table)
+    pure table
+  pure ((file, keys), table)
+  where
+    cutRecords cuts = go cuts
+      where
+        go [] rest = [rest]
+        go (key : more) rest = let (below, after) = span ((< key) . fst) rest in below : go more after
+
+-- | A part of a tier of a run with records put in: its bytes and table.
+rewritePart :: RunSpec -> Bool -> [(ByteString, ByteString)] -> ByteString -> Either String (ByteString, FirstKeys)
+rewritePart spec dropGone news old
+  | null news = (old,) <$> tableOf spec.keySize old
+  | otherwise = do
+      olds <- decodeRecords spec.keySize old
+      let results =
+            [ (key, value)
+            | (key, first : values) <- grouped olds news,
+              let value = List.foldl' (spec.combine key) first values,
+              not (dropGone && BS.null (List.foldl' (spec.combine key) BS.empty (first : values)))
+            ]
+      collect (sortedStream spec.keySize [runRecord key value | (key, value) <- results])
+  where
+    -- The values of each key, of the old records first, in key order
+    grouped [] [] = []
+    grouped xs ys =
+      let key = minimum (map fst (take 1 xs) <> map fst (take 1 ys))
+          (oldOf, xs') = span ((== key) . fst) xs
+          (newOf, ys') = span ((== key) . fst) ys
+       in (key, map snd oldOf <> map snd newOf) : grouped xs' ys'
+
+-- | The records of the bytes of a tier of a run, in order.
+decodeRecords :: Int -> ByteString -> Either String [(ByteString, ByteString)]
+decodeRecords keySize bytes = go 0
+  where
+    go at
+      | at >= BS.length bytes = Right []
+      | otherwise = do
+          (key, value, size) <- runRecordAt keySize bytes at
+          ((key, value) :) <$> go (at + size)
+
+-- | The table of the bytes of a part of a tier of a run, walked by the
+-- sizes of its records alone.
+tableOf :: Int -> ByteString -> Either String FirstKeys
+tableOf keySize bytes = go 0 (noRecords keySize)
+  where
+    go at filling
+      | at >= BS.length bytes = firstKeys filling
+      | otherwise =
+          let size = runRecordSize keySize bytes at
+           in if size <= keySize || at + size > BS.length bytes
+                then Left ("the record at " <> show at <> " of a run is not whole")
+                else go (at + size) (addRecord (BS.take keySize (BS.drop at bytes)) size filling)
+
+-- | The entry of a tier of a run.
+runEntry :: Name -> Tier -> RunSpec -> (FileName, FileName) -> FirstKeys -> RunEntry
+runEntry name tier spec (file, keys) table = RunEntry {name, tier, file, keys, keySize = spec.keySize, count = fromIntegral (keysEnd table)}
+
+runSpecOf :: Sediment -> Name -> IO RunSpec
+runSpecOf sediment name = case [spec | spec <- sediment.schema.runs, spec.name == name] of
+  spec : _ -> pure spec
+  [] -> orFail (Left ("the run " <> BC.unpack name <> " is not of the schema"))
+
+-- * Indexes
+
+-- | Writes an index tier of a layout, and its directory, from the records
+-- of tiers before (of as many bucket bits as the layout, or more) and new
+-- records ('recordOf'), a range of buckets at a time
+-- ('Sediment.HashIndex.buildPart'). Gives its count of records.
+writeIndex :: Drive -> FilePath -> FileName -> FileName -> HashLayout -> [HashIndex] -> [ByteString] -> IO Word64
+writeIndex drive folder file directory layout sources news = do
+  let path = folder </> fileNameText file
+      directoryPath = folder </> fileNameText directory
+      buckets = 2 ^ layout.bucketBits :: Int
+      total = sum [indexSize source.directory | source <- sources] + sum (map BS.length news)
+      parts = max 1 (total `div` max 1 drive.partSize)
+      each = max 1 ((buckets + parts - 1) `div` parts)
+      sorted = List.sortOn (BS.take 8) news
+  forM_ sources $ \source ->
+    when (source.directory.layout.bucketBits < layout.bucketBits) . orFail . Left $
+      "an index tier of " <> show source.directory.layout.bucketBits <> " bucket bits cannot make one of " <> show layout.bucketBits
+  act drive (Writes [path, directoryPath]) $ do
+    counts <- withBinaryFile path WriteMode $ \handle -> do
+      let go from rest counted
+            | from >= buckets = pure (reverse counted)
+            | otherwise = do
+                let to = min buckets (from + each)
+                    (here, more) = span ((< to) . bucketOf) rest
+                olds <- mapM (\source -> recordsOf source from to) sources
+                (bytes, part) <- orFail (buildPart layout from to (BS.concat (olds <> here)))
+                BS.hPut handle bytes
+                go to more (part : counted)
+      go 0 sorted []
+    built <- orFail (directoryOf layout (VU.concat counts))
+    BS.writeFile directoryPath (directoryBytes built)
+    pure (fromIntegral (VU.sum (VU.concat counts)))
+  where
+    bucketOf record
+      | layout.bucketBits == 0 = 0
+      | otherwise = fromIntegral (BS.foldl' (\n b -> n `shiftL` 8 .|. fromIntegral b) (0 :: Word64) (BS.take 8 record) `shiftR` (64 - layout.bucketBits)) :: Int
+    -- The records of a tier in the buckets of the layout from one to
+    -- before another: its own buckets that they cover
+    recordsOf source from to = do
+      let shift = source.directory.layout.bucketBits - layout.bucketBits
+          first = from `shiftL` shift
+          past = to `shiftL` shift
+          start = source.directory.starts VU.! first
+          size = source.directory.starts VU.! past - start
+      bytes <- if size == 0 then pure BS.empty else source.file.range start size
+      orFail (bucketRecords source.directory first past bytes)
+
+-- * Helpers
+
+-- | The tiers of a table, base first, each with its open file.
+tiersOf :: (HasField "name" entry Name, HasField "tier" entry Tier) => Name -> [entry] -> Map.Map Name [file] -> [(entry, file)]
+tiersOf name entries files = zip (List.sortOn (\entry -> entry.tier) (entriesOf name entries)) (Map.findWithDefault [] name files)
+
+-- | The entries of a table, in the order of the manifest.
+entriesOf :: (HasField "name" entry Name) => Name -> [entry] -> [entry]
+entriesOf name = filter (\entry -> entry.name == name)
+
+-- | The names of tables, each once, in their first order.
+tableNames :: [Name] -> [Name]
+tableNames = List.nub
+
+-- | A failure in the files of a fold, thrown to 'attempt'.
+newtype Failed = Failed String
+  deriving (Show)
+
+instance Exception Failed
+
+orFail :: Either String a -> IO a
+orFail = either (throwIO . Failed) pure
+
+-- | The files of a fold or a join, or why not: a refusal of its own, or
+-- a failure of the drive.
+attempt :: IO a -> IO (Either String a)
+attempt action =
+  try @SomeException action >>= \case
+    Right value -> pure (Right value)
+    Left e
+      | Just (Failed why) <- fromException e -> pure (Left why)
+      | Just (io :: IOException) <- fromException e -> pure (Left (show io))
+      | otherwise -> throwIO e

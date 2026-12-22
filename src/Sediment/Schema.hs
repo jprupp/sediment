@@ -91,7 +91,10 @@ data RunSpec = RunSpec
     keySize :: !Int,
     -- | the key, the older value, the newer value: the two as one. An
     -- empty value means the key is gone. It must be associative, so that
-    -- any grouping of the values of a key gives the same value.
+    -- any grouping of the values of a key gives the same value. A read
+    -- combines the values of a key from an empty value, older first: a
+    -- key that is not there is one that is gone, and a join drops the
+    -- keys that are gone.
     combine :: ByteString -> ByteString -> ByteString -> ByteString
   }
 

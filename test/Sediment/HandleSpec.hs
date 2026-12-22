@@ -5,7 +5,30 @@
 
 -- | The handle: open with its recovery and refusals, push, rollback,
 -- views and their reads, over files written by hand and the layer.
-module Sediment.HandleSpec (spec) where
+module Sediment.HandleSpec
+  ( spec,
+
+    -- * For the specs of the fold
+    schema,
+    options,
+    Tables (..),
+    tablesOf,
+    withOpen,
+    withCurrent,
+    pushed,
+    rolledBack,
+    hashOf,
+    idKey,
+    runKeys,
+    tagKeys,
+    combineOf,
+    Model (..),
+    modelSlots,
+    modelReads,
+    observe,
+    genContents,
+  )
+where
 
 import Control.Concurrent.STM (readTVarIO)
 import Control.Exception (bracket)
@@ -390,7 +413,7 @@ modelValues model name =
   where
     combined key = \case
       [] -> Nothing
-      value : values -> case List.foldl' (combineOf name key) value values of
+      values' -> case List.foldl' (combineOf name key) BS.empty values' of
         gone | BS.null gone -> Nothing
         result -> Just result
 

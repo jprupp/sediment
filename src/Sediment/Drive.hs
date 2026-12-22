@@ -59,6 +59,7 @@ module Sediment.Drive
     writeDurably,
     writeDurablyWith,
     writePrivately,
+    temporaryOf,
     syncFile,
     syncFolder,
     syncTogether,

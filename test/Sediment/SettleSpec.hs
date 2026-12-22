@@ -1,0 +1,500 @@
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE OverloadedRecordDot #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE NoFieldSelectors #-}
+
+-- | The fold and the join of an open folder. Test 2: a crash at each
+-- write, sync and rename of a fold and of a join, with a loss of power
+-- or without; the folder opens to the files of one of its manifests, a
+-- replay of the steps gives the reads of the model, and a view taken
+-- before reads the same throughout. Test 4: a join gives each key its
+-- base and recent values combined, and drops the keys that are gone.
+module Sediment.SettleSpec (spec) where
+
+import Control.Concurrent (ThreadId, forkIO)
+import Control.Concurrent.MVar
+import Control.Exception (Exception, SomeException, throwIO, try)
+import Control.Monad (forM, forM_, unless, when)
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
+import Data.List (isSuffixOf)
+import Data.List qualified as List
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
+import Data.Word (Word64, Word8)
+import GHC.Conc (BlockReason (..), ThreadStatus (..), threadStatus)
+import Sediment.Backoff (waitFor)
+import Sediment.Drive (removeIfThere)
+import Sediment.File (File (..))
+import Sediment.Folder (withFolder)
+import Sediment.Handle
+import Sediment.HandleSpec hiding (spec)
+import Sediment.Manifest.Typed (IndexEntry (..), Manifest (..), RunEntry (..), Tier (..))
+import Sediment.Run (keysEnd)
+import Sediment.RunRecord (runRecordAt)
+import Sediment.Schema
+import Sediment.Seeded (seedFromBytes)
+import Sediment.Settle
+import Sediment.Written
+import System.Directory (doesFileExist)
+import System.FilePath ((</>))
+import Test.Hspec
+import Test.Hspec.QuickCheck (modifyMaxSuccess, prop)
+import Test.QuickCheck
+
+spec :: Spec
+spec = do
+  describe "maintain" $ do
+    it "is idle when nothing is due" $ withFolder $ \folder ->
+      withOpen folder schema options $ \sediment -> do
+        maintain sediment `shouldReturn` Right Idle
+        mapM_ (pushed sediment >=> release) (take 6 (fixedSteps 0))
+        maintain sediment `shouldReturn` Right Idle
+    it "folds the oldest steps down to keep, durably" $ withFolder $ \folder -> do
+      let steps = take 7 (fixedSteps 0)
+      withOpen folder schema options $ \sediment -> do
+        mapM_ (pushed sediment >=> release) steps
+        maintain sediment `shouldReturn` Right (Folded 2)
+        settled sediment `shouldReturn` Just (steps !! 1).id
+        maintain sediment `shouldReturn` Right Idle
+        readsAre sediment (modelOf steps)
+      withOpen folder schema options $ \sediment -> do
+        settled sediment `shouldReturn` Just (steps !! 1).id
+        readsAre sediment (modelOf (take 2 steps))
+    it "joins each table whose recent tier passes joinAbove, after the fold" $ withFolder $ \folder -> do
+      let steps = take 7 (fixedSteps 0)
+      withOpen folder schema options {joinAbove = 0} $ \sediment -> do
+        mapM_ (pushed sediment >=> release) steps
+        untilIdle (maintain sediment) `shouldReturn` Right [Folded 2, Joined "ids", Joined "last", Joined "acts"]
+        readsAre sediment (modelOf steps)
+      withOpen folder schema options {joinAbove = 0} $ \sediment -> do
+        withCurrent sediment $ \view ->
+          ([e.tier | e <- view.opened.manifest.indexes], [e.tier | e <- view.opened.manifest.runs]) `shouldBe` ([Base], [Base, Base])
+        readsAre sediment (modelOf (take 2 steps))
+    it "refuses a rollback below the fold while it runs, and pushes and rolls back above it" $ withFolder $ \folder -> do
+      let steps = take 7 (fixedSteps 0)
+          other = validStep 1 (modelOf (take 6 steps)) (fixedRaw 60)
+      withOpen folder schema options $ \sediment -> do
+        mapM_ (pushed sediment >=> release) steps
+        (drive, entered, gate) <- gated
+        result <- inThread (maintainWith drive sediment)
+        takeMVar entered
+        rollback sediment (steps !! 0).id >>= \case
+          Left (TooDeep _ _) -> pure ()
+          refused -> expectationFailure ("a rollback below the fold: " <> either show (const "taken") refused)
+        rolledBack sediment (steps !! 5).id >>= release
+        pushed sediment other >>= release
+        putMVar gate ()
+        takeMVar result `shouldReturn` Right (Right (Folded 2))
+        readsAre sediment (modelOf (take 6 steps <> [other]))
+        rollback sediment (steps !! 0).id >>= \case
+          Left (TooDeep _ _) -> pure ()
+          refused -> expectationFailure ("a rollback below the files: " <> either show (const "taken") refused)
+    it "takes back the fills of a failed fold before the next fold" $ withFolder $ \folder -> do
+      let steps = take 9 (fixedSteps 0)
+          first = take 2 steps
+          others = validSteps 1 (modelOf first) [(fixedRaw h) {fillPicks = []} | h <- [20 .. 26]]
+      withOpen folder schema options $ \sediment -> do
+        mapM_ (pushed sediment >=> release) (take 7 steps)
+        maintain sediment `shouldReturn` Right (Folded 2)
+        mapM_ (pushed sediment >=> release) (drop 7 steps)
+        -- The fills are written, in slots of the files too, then the
+        -- first run tier fails
+        let failing = Drive {perform = \effect action -> if any (".run" `isSuffixOf`) (writes effect) then throwIO (userError "a failed write") else action, partSize = 64}
+        maintainWith failing sediment >>= \case
+          Left (FoldFailure _) -> pure ()
+          other -> expectationFailure ("a failed fold: " <> show other)
+        doesFileExist (folder </> undoName) `shouldReturn` True
+        rolledBack sediment (steps !! 1).id >>= release
+        mapM_ (pushed sediment >=> release) others
+        maintain sediment `shouldReturn` Right (Folded 2)
+        readsAre sediment (modelOf (first <> others))
+      withOpen folder schema options $ \sediment -> readsAre sediment (modelOf (first <> take 2 others))
+    it "makes close wait for a fold" $ withFolder $ \folder -> do
+      let steps = take 7 (fixedSteps 0)
+      sediment <- open folder schema options >>= either (fail . show) pure
+      mapM_ (pushed sediment >=> release) steps
+      (drive, entered, gate) <- gated
+      result <- inThread (maintainWith drive sediment)
+      takeMVar entered
+      closed <- newEmptyMVar
+      closer <- forkIO (close sediment >>= putMVar closed)
+      waitsOnMVar closer `shouldReturn` True
+      isEmptyMVar closed `shouldReturn` True
+      putMVar gate ()
+      takeMVar result `shouldReturn` Right (Right (Folded 2))
+      takeMVar closed
+      withOpen folder schema options $ \reopened -> settled reopened `shouldReturn` Just (steps !! 1).id
+    it "keeps the tables of the tiers that a fold leaves" $ withFolder $ \folder -> do
+      let steps = take 9 (fixedSteps 0)
+      withOpen folder schema options $ \sediment -> do
+        mapM_ (pushed sediment >=> release) (take 7 steps)
+        maintain sediment `shouldReturn` Right (Folded 2)
+        -- The tables of the base tiers are in memory: a fold reads none
+        forM_ [fileOf "ids" ".0.dir", fileOf "last" ".0.keys", fileOf "acts" ".0.keys"] $ \name ->
+          removeIfThere (folder </> name)
+        mapM_ (pushed sediment >=> release) (drop 7 steps)
+        maintain sediment `shouldReturn` Right (Folded 2)
+        readsAre sediment (modelOf steps)
+
+  describe "a crash in a fold or a join (test 2)" $
+    modifyMaxSuccess (const 10) $
+      prop "opens to one manifest's files, replays to the model, and keeps the views" $
+        forAll (choose (7, 9) >>= \n -> vectorOf n genRaw) $ \raws ->
+          ioProperty (crashes (validSteps 0 emptyModel raws))
+
+  describe "a join (test 4)" $ do
+    modifyMaxSuccess (const 10) $
+      prop "gives each key its values combined, drops the keys gone, and reads the same" $
+        forAll ((,) <$> genContents <*> elements [1, 24, 1024 * 1024]) $ \(contents, partSize) ->
+          ioProperty (withFolder (\folder -> joins folder contents partSize))
+    it "drops a key that a recent tier deletes" $ withFolder $ \folder -> do
+      let contents =
+            emptyContents
+              { runRecords =
+                  Map.fromList
+                    [ ("last", [[("\0\0", "a"), ("\0\1", "b")], [("\0\0", ""), ("\0\2", "c")]]),
+                      ("acts", [[("\0\1", "Sx")], [("\0\1", "Ay"), ("\0\1", ""), ("\0\1", "Az")]])
+                    ]
+              }
+      seed <- maybe (fail "seed") pure (seedFromBytes (BS.replicate 16 7))
+      _ <- writeFolder folder schema options.keep seed contents
+      withOpen folder schema options {joinAbove = 0} $ \sediment -> do
+        untilIdle (maintain sediment) `shouldReturn` Right [Joined "last", Joined "acts"]
+        withCurrent sediment $ \view -> do
+          baseRecords view "last" `shouldReturn` [("\0\1", "b"), ("\0\2", "c")]
+          baseRecords view "acts" `shouldReturn` [("\0\1", "Sz")]
+          find view (tablesOf sediment).last "\0\0" `shouldReturn` Nothing
+          find view (tablesOf sediment).acts "\0\1" `shouldReturn` Just "Sz"
+
+-- * Steps
+
+-- | What a step holds, before the model gives it a height and the slots
+-- that it fills.
+data Raw = Raw
+  { blocks :: [[Word8]],
+    growSp :: Word64,
+    growTq :: Word64,
+    fillPicks :: [(Int, Word8)],
+    entryRaw :: [(Int, Word8)],
+    lasts :: [(Int, Maybe Word8)],
+    acted :: [(Int, Int, Word8)],
+    tagRaw :: [(Int, Word8)]
+  }
+  deriving (Show)
+
+genRaw :: Gen Raw
+genRaw =
+  Raw
+    <$> short (vectorOf 3 arbitrary)
+    <*> choose (0, 2)
+    <*> choose (0, 2)
+    <*> short ((,) <$> choose (0, 50) <*> arbitrary)
+    <*> short ((,) <$> choose (0, 50) <*> arbitrary)
+    <*> short ((,) <$> choose (0, 50) <*> frequency [(1, pure Nothing), (3, Just <$> arbitrary)])
+    <*> short ((,,) <$> choose (0, 50) <*> choose (0, 2) <*> arbitrary)
+    <*> short ((,) <$> choose (0, 50) <*> arbitrary)
+  where
+    short gen = choose (0, 3) >>= \n -> vectorOf n gen
+
+-- | A raw step of a number, the same each time.
+fixedRaw :: Word8 -> Raw
+fixedRaw h =
+  Raw
+    { blocks = [[1, 2, h]],
+      growSp = 1,
+      growTq = 1,
+      fillPicks = [(0, h)],
+      entryRaw = [(fromIntegral h, h)],
+      lasts = [(fromIntegral h, Just h)],
+      acted = [(fromIntegral h, fromIntegral h `mod` 3, h)],
+      tagRaw = [(fromIntegral h, h)]
+    }
+
+fixedSteps :: Word8 -> [Step]
+fixedSteps branch = validSteps branch emptyModel (map fixedRaw [0 .. 30])
+
+emptyModel :: Model
+emptyModel = Model {files = emptyContents, steps = []}
+
+modelOf :: [Step] -> Model
+modelOf steps = Model {files = emptyContents, steps}
+
+-- | Steps on a model, one after another.
+validSteps :: Word8 -> Model -> [Raw] -> [Step]
+validSteps branch = go
+  where
+    go _ [] = []
+    go model (raw : rest) = let step = validStep branch model raw in step : go model {steps = model.steps <> [step]} rest
+
+-- | A step that a fold may write: it fills only slots that are empty,
+-- with the stamp of its height, and raises the bounds to its height and
+-- one.
+validStep :: Word8 -> Model -> Raw -> Step
+validStep branch model raw =
+  Step
+    { id = StepId height (hashOf branch height),
+      appended = [("blk", BS.concat (map BS.pack raw.blocks))],
+      grown = [("sp", raw.growSp), ("tq", raw.growTq)],
+      fills =
+        [ ("sp", [(n, BS.pack [fromIntegral height, v, v]) | (n, v) <- picks "sp" 1]),
+          ("tq", [(n, BS.pack [fromIntegral (height `div` 256), fromIntegral height, v, v]) | (n, v) <- picks "tq" 2])
+        ],
+      bounds = [("sp", fromIntegral height + 1), ("tq", fromIntegral height + 1)],
+      entries = [("ids", [(idKey (i `mod` 4), BS.pack [fromIntegral (i `mod` 4), p]) | (i, p) <- raw.entryRaw])],
+      records =
+        [ ("last", [(keyOf i, maybe "" BS.singleton value) | (i, value) <- raw.lasts]),
+          ("acts", [(keyOf i, action kind byte) | (i, kind, byte) <- raw.acted])
+        ],
+      tags = Map.toList (Map.fromList [(tagKeys !! (i `mod` length tagKeys), BS.singleton (0x21 + v `mod` 90)) | (i, v) <- raw.tagRaw])
+    }
+  where
+    height = case reverse model.steps of
+      newest : _ -> newest.id.height + 1
+      [] -> maybe 0 (\stepId -> stepId.height + 1) model.files.settledStep
+    picks name size =
+      let empties = [i | (i, Nothing) <- zip [0 :: Word64 ..] (modelSlots model name size)]
+       in List.nubBy (\a b -> fst a == fst b) [(empties !! (pick `mod` length empties), v) | not (null empties), (pick, v) <- raw.fillPicks]
+    keyOf i = runKeys !! (i `mod` length runKeys)
+    action :: Int -> Word8 -> ByteString
+    action 0 _ = ""
+    action 1 byte = "S" <> BS.singleton byte
+    action _ byte = "A" <> BS.singleton byte
+
+-- * Helpers
+
+readsAre :: Sediment -> Model -> Expectation
+readsAre sediment model = withCurrent sediment $ \view -> firstDifference model <$> observe sediment view `shouldReturn` Nothing
+
+-- | The first read of a view that differs from the model's.
+firstDifference :: Model -> [(String, String)] -> Maybe ((String, String), (String, String))
+firstDifference model seen = case [(w, s) | (w, s) <- zip wanted seen, w /= s] of
+  difference : _ -> Just difference
+  []
+    | length wanted /= length seen -> Just (("reads", show (length wanted)), ("reads", show (length seen)))
+    | otherwise -> Nothing
+  where
+    wanted = modelReads model
+
+-- | Maintains until nothing is due: what each call did.
+untilIdle :: IO (Either FoldFailure Maintained) -> IO (Either FoldFailure [Maintained])
+untilIdle oneCall = go (20 :: Int) []
+  where
+    go 0 _ = pure (Left (FoldFailure "still due after 20 calls"))
+    go n done =
+      oneCall >>= \case
+        Left failure -> pure (Left failure)
+        Right Idle -> pure (Right (reverse done))
+        Right other -> go (n - 1) (other : done)
+
+(>=>) :: (a -> IO b) -> (b -> IO c) -> a -> IO c
+(f >=> g) x = f x >>= g
+
+-- | Runs an action in a thread: its result, or what it threw.
+inThread :: IO a -> IO (MVar (Either String a))
+inThread action = do
+  result <- newEmptyMVar
+  _ <- forkIO (try @SomeException action >>= putMVar result . either (Left . show) Right)
+  pure result
+
+-- | A drive whose first effect waits for a gate: it says when it waits.
+gated :: IO (Drive, MVar (), MVar ())
+gated = do
+  entered <- newEmptyMVar
+  gate <- newEmptyMVar
+  let perform :: Effect -> IO a -> IO a
+      perform _ action = do
+        first <- tryPutMVar entered ()
+        when first (readMVar gate)
+        action
+  pure (Drive {perform, partSize = 64}, entered, gate)
+
+-- | Whether a thread waits on an MVar, once it waits or has ended.
+waitsOnMVar :: ThreadId -> IO Bool
+waitsOnMVar thread = (== ThreadBlocked BlockedOnMVar) <$> waitFor "a thread to wait on an MVar" settledStatus (threadStatus thread)
+  where
+    settledStatus = \case
+      ThreadBlocked BlockedOnMVar -> True
+      ThreadFinished -> True
+      ThreadDied -> True
+      _ -> False
+
+writes :: Effect -> [FilePath]
+writes = \case
+  Writes paths -> paths
+  WritesSynced paths -> paths
+  _ -> []
+
+-- * Test 2
+
+data Crash = Crash
+  deriving (Show)
+
+instance Exception Crash
+
+data Loss = PowerLoss | ProcessCrash
+  deriving (Eq, Show)
+
+-- | A drive that stops, as a crash, at the effect of a number and at
+-- each one after; it keeps, for a loss of power, what each file that it
+-- wrote and did not sync held before.
+data Crasher = Crasher
+  { drive :: Drive,
+    done :: IORef Int,
+    dirty :: IORef (Map FilePath (Maybe ByteString))
+  }
+
+crasher :: Int -> IO Crasher
+crasher at = do
+  done <- newIORef 0
+  dirty <- newIORef Map.empty
+  let held path = do
+        there <- doesFileExist path
+        if there then Just <$> BS.readFile path else pure Nothing
+      perform :: Effect -> IO a -> IO a
+      perform effect action = do
+        n <- readIORef done
+        when (n >= at) (throwIO Crash)
+        writeIORef done (n + 1)
+        case effect of
+          Writes paths -> forM_ paths $ \path -> do
+            known <- Map.member path <$> readIORef dirty
+            unless known (held path >>= \was -> modifyIORef' dirty (Map.insert path was))
+          WritesSynced paths -> modifyIORef' dirty (\files -> foldr Map.delete files paths)
+          Syncs paths -> modifyIORef' dirty (\files -> foldr Map.delete files paths)
+          Renames from to -> do
+            files <- readIORef dirty
+            -- A file renamed before its sync may be lost after the rename
+            if Map.member from files
+              then held to >>= \was -> writeIORef dirty (Map.insert to was (Map.delete from files))
+              else writeIORef dirty (Map.delete to files)
+          Removes _ -> pure ()
+        action
+  pure Crasher {drive = Drive {perform, partSize = 24}, done, dirty}
+
+-- | A loss of power: each file written and not synced holds what it held
+-- before.
+losePower :: Crasher -> IO ()
+losePower c = readIORef c.dirty >>= mapM_ (\(path, was) -> maybe (removeIfThere path) (BS.writeFile path) was) . Map.toList
+
+crashes :: [Step] -> IO Property
+crashes steps = go 0
+  where
+    go at
+      | at > 500 = pure (counterexample "more than 500 effects" False)
+      | otherwise = do
+          results <- forM [PowerLoss, ProcessCrash] $ \loss -> withFolder (\folder -> crashAt folder loss at steps)
+          case [why | Left why <- results] of
+            why : _ -> pure (counterexample ("a crash at effect " <> show at <> ": " <> why) False)
+            []
+              | and [finished | Right finished <- results] -> pure (property True)
+              | otherwise -> go (at + 1)
+
+-- | Pushes the steps, maintains with a crash at an effect, opens again,
+-- replays and maintains: whether it ran to the end without a crash, or
+-- what differs.
+crashAt :: FilePath -> Loss -> Int -> [Step] -> IO (Either String Bool)
+crashAt folder loss at steps = do
+  let options' = options {joinAbove = 0}
+      model = modelOf steps
+      folded = steps !! (length steps - options.keep - 1)
+      check sediment what view = do
+        seen <- observe sediment view
+        pure (maybe [] (\d -> [what <> ": " <> show d]) (firstDifference model seen))
+  c <- crasher at
+  sediment <- open folder schema options' >>= either (fail . show) pure
+  mapM_ (pushed sediment >=> release) steps
+  view <- current sediment
+  first <- check sediment "the view before" view
+  outcome <- try @Crash (untilIdle (maintainWith c.drive sediment))
+  during <- check sediment "the view after the crash" view
+  close sediment
+  when (loss == PowerLoss) (losePower c)
+  afterClose <- check sediment "the view after close" view
+  later <- withOpen folder schema options' $ \reopened -> do
+    top <- settled reopened
+    let replay = [step | step <- steps, maybe True (\stepId -> step.id.height > stepId.height) top]
+        settledWell = [show loss <> ": settled at " <> show top | top `notElem` [Nothing, Just folded.id]]
+    mapM_ (pushed reopened >=> release) replay
+    replayed <- withCurrent reopened (\v -> firstDifference model <$> observe reopened v)
+    maintained <- untilIdle (maintain reopened)
+    final <- withCurrent reopened (\v -> firstDifference model <$> observe reopened v)
+    pure $
+      settledWell
+        <> maybe [] (\d -> [show loss <> ": after the replay: " <> show d]) replayed
+        <> either (\why -> [show loss <> ": maintain: " <> show why]) (const []) maintained
+        <> maybe [] (\d -> [show loss <> ": after maintain: " <> show d]) final
+  release view
+  let problems = first <> during <> afterClose <> later
+      finished = case outcome of
+        Right (Right _) -> True
+        _ -> False
+  pure $ case (problems, outcome) of
+    (_ : _, _) -> Left (unlines problems)
+    ([], Right (Left why)) -> Left ("maintain: " <> show why)
+    ([], _) -> Right finished
+
+-- * Test 4
+
+-- | Joins every table of a folder of contents: each run's base tier then
+-- holds its keys once, with their values combined, older first, and not
+-- the keys gone; each index one tier of all its entries; and the reads
+-- are those of the contents.
+joins :: FilePath -> Contents -> Int -> IO Property
+joins folder contents partSize = do
+  seed <- maybe (fail "seed") pure (seedFromBytes (BS.replicate 16 7))
+  _ <- writeFolder folder schema options.keep seed contents
+  withOpen folder schema options {joinAbove = 0} $ \sediment -> do
+    done <- untilIdle (maintainWith Drive {perform = \_ action -> action, partSize} sediment)
+    withCurrent sediment $ \view -> do
+      seen <- observe sediment view
+      runs <- forM ["last", "acts"] $ \name -> do
+        let tiers = Map.findWithDefault [] name contents.runRecords
+            joined = case tiers of
+              [_, recent] | not (null recent) -> True
+              _ -> False
+            wanted
+              | joined = combinedRecords name (concat tiers)
+              | otherwise = concat (take 1 tiers)
+        found <- baseRecords view name
+        let entries = [e | e <- view.opened.manifest.runs, e.name == name]
+        pure
+          [ "the run " <> show name <> ": " <> show found <> ", not " <> show wanted
+          | found /= wanted || (joined && map (\e -> e.tier) entries /= [Base])
+          ]
+      let indexTiers = Map.findWithDefault [] "ids" contents.indexEntries
+          indexes = [(e.tier, e.count) | e <- view.opened.manifest.indexes]
+          wantedIndexes = case indexTiers of
+            [base, recent] | not (null recent) -> [(Base, fromIntegral (length base + length recent))]
+            _ -> [(tier, fromIntegral (length entries)) | (tier, entries) <- zip [Base, Recent] indexTiers]
+          problems =
+            concat runs
+              <> ["the index: " <> show indexes <> ", not " <> show wantedIndexes | indexes /= wantedIndexes]
+              <> maybe [] (\d -> ["reads: " <> show d]) (firstDifference Model {files = contents, steps = []} seen)
+              <> either (\why -> ["maintain: " <> show why]) (const []) done
+      pure (counterexample (unlines problems) (null problems))
+
+-- | The records of runs, each key's values combined, older first; not
+-- the keys whose values, combined from an empty value, give none.
+combinedRecords :: Name -> [(ByteString, ByteString)] -> [(ByteString, ByteString)]
+combinedRecords name records =
+  [ (key, List.foldl' (combineOf name key) first rest)
+  | (key, first : rest) <- Map.toList (Map.fromListWith (flip (<>)) [(key, [value]) | (key, value) <- records]),
+    not (BS.null (List.foldl' (combineOf name key) BS.empty (first : rest)))
+  ]
+
+-- | The records of the base tier of a run, as the files hold them.
+baseRecords :: View -> Name -> IO [(ByteString, ByteString)]
+baseRecords view name = case Map.findWithDefault [] name view.opened.runs of
+  base : _ -> do
+    let size = keysEnd base.keys
+    bytes <- if size == 0 then pure BS.empty else base.file.range 0 size
+    either fail pure (decode bytes 0)
+  [] -> fail ("no tier of " <> show name)
+  where
+    decode bytes at
+      | at >= BS.length bytes = Right []
+      | otherwise = do
+          (key, value, size) <- runRecordAt 2 bytes at
+          ((key, value) :) <$> decode bytes (at + size)
