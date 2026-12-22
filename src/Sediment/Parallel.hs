@@ -83,8 +83,7 @@ import Sediment.CacheFirst (fromDrive, fromMemory)
 -- another thread changed it meanwhile, and 32 workers on a few cores try
 -- again and again.
 --
--- One worker is the thread of the caller: a thread started for it would
--- cost and gain nothing.
+-- Every worker runs in a thread of its own: the caller waits for them.
 pooled :: Int -> [a] -> (a -> IO b) -> IO [b]
 pooled atOnce' items action
   | workers == 1 = mapM action items
@@ -151,8 +150,8 @@ inParallel readsAtOnce action items = do
 
 -- | The first pass of 'inParallel': the items of ranks 0 to the count,
 -- less 1, with their bytes in memory only, on a count of threads; it
--- gives the ranks of the items that did not run, in order. One thread
--- is the thread of the caller.
+-- gives the ranks of the items that did not run, in order. Every thread
+-- is a thread of its own: the caller waits for them.
 --
 -- Each thread runs all its items in one attempt ('fromMemory'): an
 -- attempt costs a few hundred nanoseconds, as much as an item that reads

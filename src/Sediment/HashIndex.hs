@@ -146,8 +146,8 @@ checkLayout layout = do
 -- | The index and its directory, from records of 'recordOf' one after
 -- the other, in any order. The records are sorted by the sort kernel
 -- ("Sediment.Sort"), by their first 8 bytes, so a bucket holds its
--- records in the order of their fingerprints, and records of the same
--- first 8 bytes in the order of their payloads.
+-- records in the order of their fingerprints. The order of records of
+-- the same first 8 bytes is not specified.
 buildIndex :: HashLayout -> ByteString -> Either String (ByteString, Directory)
 buildIndex layout records = do
   checkLayout layout
