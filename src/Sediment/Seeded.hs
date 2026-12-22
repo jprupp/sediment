@@ -101,11 +101,12 @@ sipRound (State v0 v1 v2 v3) =
       b4 = b2 `rotateL` 32
    in State b0 b3 b4 b1
 
--- | The 8 bytes of a key under a seed: SipHash-2-4, least significant
--- byte of the result first, as the reference gives them. A key of any
--- length is hashed.
+-- | The 8 bytes of a key under a seed: SipHash-2-4, most significant
+-- byte of the result first, as every number of sediment is written. (The
+-- reference prints the result least significant byte first: reverse its
+-- bytes to compare.) A key of any length is hashed.
 keyed :: Seed -> ByteString -> ByteString
-keyed (Seed seed) message = BS.pack [fromIntegral (result `shiftR` (8 * i)) | i <- [0 .. 7]]
+keyed (Seed seed) message = BS.pack [fromIntegral (result `shiftR` (56 - 8 * i)) | i <- [0 .. 7]]
   where
     k0 = wordAt seed 0 8
     k1 = wordAt seed 8 8

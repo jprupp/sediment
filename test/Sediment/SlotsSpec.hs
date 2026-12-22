@@ -54,8 +54,9 @@ spec = do
       decodeUndoList "undo 1\n" 2 "undo 2\nhd" `shouldSatisfy` isLeft
     it "refuses a list cut inside the bytes of the caller" $
       decodeUndoList "undo 1\n" 4 "undo 1\nhd" `shouldSatisfy` isLeft
-    it "refuses slots that end in stray bytes" $
-      decodeUndoList "undo 1\n" 2 (encodeUndoList "undo 1\n" "hd" [1] <> "abc") `shouldSatisfy` isLeft
+    it "refuses bytes after the header that are not whole slots" $ do
+      decodeUndoList "undo 1\n" 2 (encodeUndoList "undo 1\n" "hd" [1, 258] <> "xyz") `shouldSatisfy` isLeft
+      decodeUndoList "undo 1\n" 2 (BS.dropEnd 1 (encodeUndoList "undo 1\n" "hd" [1, 258])) `shouldSatisfy` isLeft
   describe "replaceEnd" $ do
     it "writes bytes at an offset and cuts the file where they end" $
       withFolder $ \folder -> do
@@ -120,9 +121,9 @@ filledRecord shape slot stamp =
 
 stampsSpec :: Spec
 stampsSpec = describe "stamps and bounds" $ do
-  it "reads a stamp least significant first" $ do
-    stampOf spenders (hex "e8030000aabbccdd") `shouldBe` 1000
-    encodeStamp spenders 1000 `shouldBe` Right (hex "e8030000")
+  it "reads a stamp most significant first" $ do
+    stampOf spenders (hex "000003e8aabbccdd") `shouldBe` 1000
+    encodeStamp spenders 1000 `shouldBe` Right (hex "000003e8")
   it "has an empty stamp of all ff, which no fill can have" $ do
     emptyStamp spenders `shouldBe` 0xffffffff
     emptyStamp (either error id (slotShape 8 8)) `shouldBe` maxBound
@@ -203,9 +204,9 @@ readSpec = describe "growing, filling and reading" $ do
 undoSpec :: Spec
 undoSpec = describe "the undo list of a fold" $ do
   let undo = UndoList 413 [("spenders", [1, 258, 0x0102030405060708]), ("smalls", [])]
-  it "writes its line, its generation and each table, least significant first" $
+  it "writes its line, its generation and each table, most significant first" $
     encodeUndo (UndoList 2 [("ab", [1])])
-      `shouldBe` "sediment-undo 1\n" <> hex "0200000000000000" <> hex "01000000" <> hex "0200" <> "ab" <> hex "0100000000000000" <> hex "0100000000000000"
+      `shouldBe` "sediment-undo 1\n" <> hex "0000000000000002" <> hex "00000001" <> hex "0002" <> "ab" <> hex "0000000000000001" <> hex "0000000000000001"
   it "reads back what it wrote" $
     decodeUndo (encodeUndo undo) `shouldBe` Right undo
   it "refuses another first line, a list cut short, and bytes left over" $ do

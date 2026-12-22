@@ -19,7 +19,8 @@ paperSeed = maybe (error "the seed of the paper is 16 bytes") id (seedFromBytes 
 
 -- | The outputs of SipHash-2-4 for the key of the paper and the messages
 -- of 0, 1, 2 ... 63 bytes (00, 00 01, 00 01 02 ...), as the paper lists
--- them: 8 bytes each, least significant first.
+-- them: 8 bytes each, least significant first. 'keyed' gives them most
+-- significant first, so the tests reverse them.
 published :: [Text]
 published =
   [ "310e0edd47db6f72",
@@ -95,17 +96,17 @@ message n = BS.pack (map fromIntegral [0 .. n - 1])
 spec :: Spec
 spec = do
   describe "keyed" $ do
-    it "gives the 64 outputs that the paper publishes" $
-      [keyed paperSeed (message n) | n <- [0 .. length published - 1]]
+    it "gives the 64 outputs that the paper publishes, most significant byte first" $
+      [BS.reverse (keyed paperSeed (message n)) | n <- [0 .. length published - 1]]
         `shouldBe` map hex published
     it "gives the published outputs for the lengths at the edges of a word" $
       [(n, keyed paperSeed (message n)) | n <- [0, 1, 7, 8, 15, 63]]
-        `shouldBe` [ (0, hex "310e0edd47db6f72"),
-                     (1, hex "fd67dc93c539f874"),
-                     (7, hex "37d1018bf50002ab"),
-                     (8, hex "6224939a79f5f593"),
-                     (15, hex "e545be4961ca29a1"),
-                     (63, hex "724506eb4c328a95")
+        `shouldBe` [ (0, hex "726fdb47dd0e0e31"),
+                     (1, hex "74f839c593dc67fd"),
+                     (7, hex "ab0200f58b01d137"),
+                     (8, hex "93f5f5799a932462"),
+                     (15, hex "a129ca6149be45e5"),
+                     (63, hex "958a324ceb064572")
                    ]
     it "gives another output under another seed" $ do
       Right other <- pure (seedFromHex "ffeeddccbbaa99887766554433221100")

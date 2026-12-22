@@ -24,7 +24,7 @@
 -- == Stamps and bounds
 --
 -- A slot record starts with a /stamp/: a number of @stampSize@ bytes,
--- least significant first, that the caller chooses so that it grows with
+-- most significant first, that the caller chooses so that it grows with
 -- age. For the spenders it is the number of the spending transaction. All
 -- bytes @ff@ is the empty stamp ('emptyStamp'): an empty slot is all
 -- @ff@ ('emptyRecord'). The manifest holds a /bound/ for each file of
@@ -119,11 +119,11 @@ import Control.Monad (forM, forM_, replicateM, unless, when)
 import Data.Bits (shiftL, shiftR, (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
-import Data.ByteString.Builder (Builder, byteString, toLazyByteString, word16LE, word32LE, word64BE, word64LE)
+import Data.ByteString.Builder (Builder, byteString, toLazyByteString, word16BE, word32BE, word64BE)
 import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy qualified as BL
 import Data.ByteString.Unsafe (unsafeUseAsCStringLen)
-import Data.Bytewise (getBE, getBytes, getLE, isEmpty, remaining, runGet)
+import Data.Bytewise (getBE, getBytes, isEmpty, remaining, runGet)
 import Data.IntSet qualified as IntSet
 import Data.List (sortOn)
 import Data.Maybe (isNothing)
@@ -168,16 +168,16 @@ emptyRecord :: SlotShape -> ByteString
 emptyRecord shape = BS.replicate shape.recordSize 0xff
 
 -- | The stamp at the start of a record: its first @stampSize@ bytes,
--- least significant first.
+-- most significant first.
 stampOf :: SlotShape -> ByteString -> Word64
-stampOf shape record = BS.foldr' (\byte stamp -> stamp `shiftL` 8 .|. fromIntegral byte) 0 (BS.take shape.stampSize record)
+stampOf shape record = BS.foldl' (\stamp byte -> stamp `shiftL` 8 .|. fromIntegral byte) 0 (BS.take shape.stampSize record)
 
 -- | The bytes of a stamp, for the start of a record, or why it cannot be
 -- one: the empty stamp and larger numbers are not.
 encodeStamp :: SlotShape -> Word64 -> Either String ByteString
 encodeStamp shape stamp
   | stamp >= emptyStamp shape = Left ("the stamp " <> show stamp <> " does not fit below the empty stamp of " <> show shape.stampSize <> " bytes")
-  | otherwise = Right (BS.pack [fromIntegral (stamp `shiftR` (8 * i)) | i <- [0 .. shape.stampSize - 1]])
+  | otherwise = Right (BS.pack [fromIntegral (stamp `shiftR` (8 * (shape.stampSize - 1 - i))) | i <- [0 .. shape.stampSize - 1]])
 
 -- | A record as a view of a bound sees it: 'Nothing' when it is empty for
 -- that view, which is when its stamp is the empty stamp or is at or above
@@ -264,21 +264,21 @@ undoLine = "sediment-undo 1\n"
 -- | The bytes of an undo list: its first line; the generation in 8
 -- bytes; the count of tables in 4; then for each table, the size of its
 -- name in 2 bytes, its name, the count of its slots in 8 and each slot
--- in 8. Every number is least significant first.
+-- in 8. Every number is most significant first.
 encodeUndo :: UndoList -> ByteString
 encodeUndo undo =
   BL.toStrict . toLazyByteString $
     byteString undoLine
-      <> word64LE undo.generation
-      <> word32LE (fromIntegral (length undo.filled))
+      <> word64BE undo.generation
+      <> word32BE (fromIntegral (length undo.filled))
       <> foldMap table undo.filled
   where
     table :: (ByteString, [Word64]) -> Builder
     table (name, slots) =
-      word16LE (fromIntegral (BS.length name))
+      word16BE (fromIntegral (BS.length name))
         <> byteString name
-        <> word64LE (fromIntegral (length slots))
-        <> foldMap word64LE slots
+        <> word64BE (fromIntegral (length slots))
+        <> foldMap word64BE slots
 
 -- | An undo list from its bytes, or why they are not one: another first
 -- line, bytes cut short, or bytes left over.
@@ -288,14 +288,14 @@ decodeUndo bytes
   | otherwise = runGet list (BS.drop (BS.length undoLine) bytes)
   where
     list = do
-      generation <- getLE @Word64
-      tables <- getLE @Word32
+      generation <- getBE @Word64
+      tables <- getBE @Word32
       filled <- replicateM (fromIntegral tables) $ do
-        name <- getBytes . fromIntegral =<< getLE @Word16
-        count <- getLE @Word64
+        name <- getBytes . fromIntegral =<< getBE @Word16
+        count <- getBE @Word64
         left <- remaining
         when (count > fromIntegral left `div` 8) (fail "the undo list names more slots than it holds")
-        slots <- replicateM (fromIntegral count) (getLE @Word64)
+        slots <- replicateM (fromIntegral count) (getBE @Word64)
         pure (name, slots)
       done <- isEmpty
       unless done (fail "bytes after the last table of the undo list")
@@ -448,7 +448,9 @@ encodeUndoList line header slots =
   line <> BL.toStrict (toLazyByteString (byteString header <> foldMap word64BE slots))
 
 -- | An undo list of 'encodeUndoList' from its bytes, with its first line
--- and the size of the caller's bytes: those bytes, and the slots.
+-- and the size of the caller's bytes: those bytes, and the slots. The
+-- bytes after the header must be whole slots of 8 bytes: a part of one
+-- is an error, not dropped.
 decodeUndoList :: ByteString -> Int -> ByteString -> Either String (ByteString, [Word64])
 decodeUndoList line headerSize bytes
   | not (line `BS.isPrefixOf` bytes) = Left "the file is not an undo list of this format"

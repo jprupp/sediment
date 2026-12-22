@@ -63,7 +63,7 @@ data ArraySpec = ArraySpec
   deriving (Eq, Show)
 
 -- | A table of slots: records of one size, whose first @stampSize@ bytes
--- are the stamp, least significant first. A stamp of all @ff@ bytes is an
+-- are the stamp, most significant first. A stamp of all @ff@ bytes is an
 -- empty slot.
 data SlotSpec = SlotSpec
   { name :: !Name,

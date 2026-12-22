@@ -168,15 +168,15 @@ spec = do
           -- above the bound (5 for sp, 300 for tq), one of them torn
           writeSlot folder "sp" 3 1 (BS.pack [5, 8, 8])
           writeSlot folder "sp" 3 2 (BS.pack [200, 8, 8])
-          writeSlot folder "tq" 4 0 (BS.pack [0x2c, 0x01, 8, 8])
-          writeSlot folder "tq" 4 1 (BS.pack [0x2d, 0xff, 0xff, 0xff])
+          writeSlot folder "tq" 4 0 (BS.pack [0x01, 0x2c, 8, 8])
+          writeSlot folder "tq" 4 1 (BS.pack [0xff, 0x2d, 0xff, 0xff])
           slot early t.sp 0 4 `shouldReturn` [Just (BS.pack [1, 9, 9]), Nothing, Nothing, Just (BS.pack [3, 9, 9])]
-          slot early t.tq 0 3 `shouldReturn` [Nothing, Nothing, Just (BS.pack [0x2b, 0x01, 7, 7])]
+          slot early t.tq 0 3 `shouldReturn` [Nothing, Nothing, Just (BS.pack [0x01, 0x2b, 7, 7])]
           -- The step that the fold writes, in the layer: its value is given
-          let step10 = (stepOf Model {files = baseContents, steps = []} 10 sampleSeed) {fills = [("sp", [(1, BS.pack [5, 8, 8])]), ("tq", [(0, BS.pack [0x2c, 0x01, 8, 8])])]}
+          let step10 = (stepOf Model {files = baseContents, steps = []} 10 sampleSeed) {fills = [("sp", [(1, BS.pack [5, 8, 8])]), ("tq", [(0, BS.pack [0x01, 0x2c, 8, 8])])]}
           view <- pushed sediment step10
           slot view t.sp 0 4 `shouldReturn` [Just (BS.pack [1, 9, 9]), Just (BS.pack [5, 8, 8]), Nothing, Just (BS.pack [3, 9, 9])]
-          slot view t.tq 0 3 `shouldReturn` [Just (BS.pack [0x2c, 0x01, 8, 8]), Nothing, Just (BS.pack [0x2b, 0x01, 7, 7])]
+          slot view t.tq 0 3 `shouldReturn` [Just (BS.pack [0x01, 0x2c, 8, 8]), Nothing, Just (BS.pack [0x01, 0x2b, 7, 7])]
           slot early t.sp 1 1 `shouldReturn` [Nothing]
           mapM_ release [early, view]
   describe "the handle against a model" $
@@ -309,7 +309,7 @@ baseContents =
       slotRecords =
         Map.fromList
           [ ("sp", (5, [BS.pack [1, 9, 9], empty3, empty3, BS.pack [3, 9, 9]])),
-            ("tq", (300, [empty4, empty4, BS.pack [0x2b, 0x01, 7, 7]]))
+            ("tq", (300, [empty4, empty4, BS.pack [0x01, 0x2b, 7, 7]]))
           ],
       indexEntries =
         Map.fromList
@@ -376,7 +376,7 @@ modelSlots model name stampSize =
   where
     (bound, base) = Map.findWithDefault (0, []) name model.files.slotRecords
     grown = sum [n | step <- model.steps, (other, n) <- step.grown, other == name]
-    stampOf record = sum [fromIntegral b `shiftL` (8 * i) | (i, b) <- zip [0 ..] (BS.unpack (BS.take stampSize record))] :: Word64
+    stampOf record = BS.foldl' (\n b -> n `shiftL` 8 + fromIntegral b) 0 (BS.take stampSize record) :: Word64
 
 modelCandidates :: Model -> ByteString -> [ByteString]
 modelCandidates model key =
@@ -490,7 +490,7 @@ stepOf model height seed =
       grown = [("sp", seed.grow), ("tq", seed.grow)],
       fills =
         [ ("sp", [(raw `mod` slotsOf "sp" 1, BS.pack [value, value, 1]) | slotsOf "sp" 1 > 0, (raw, value) <- seed.fillRaw]),
-          ("tq", [(raw `mod` slotsOf "tq" 2, BS.pack [value, 0, value, 2]) | slotsOf "tq" 2 > 0, (raw, value) <- seed.fillRaw])
+          ("tq", [(raw `mod` slotsOf "tq" 2, BS.pack [0, value, value, 2]) | slotsOf "tq" 2 > 0, (raw, value) <- seed.fillRaw])
         ],
       bounds = [("sp", b) | Just b <- [seed.bound]],
       entries = [("ids", [(idKey (i `mod` length idKeys), BS.pack [fromIntegral (i `mod` length idKeys), p]) | (i, p) <- seed.entryRaw])],
@@ -562,7 +562,7 @@ genContents = do
       records <- short $ frequency [(1, pure (BS.replicate size 0xff)), (3, (\s -> BS.pack (take stampSize (stampBytes s)) <> BS.replicate (size - stampSize) 7) <$> stamps)]
       pure (bound, records)
     stampBytes :: Word64 -> [Word8]
-    stampBytes s = [fromIntegral s, fromIntegral (s `div` 256)]
+    stampBytes s = [fromIntegral (s `div` 256), fromIntegral s]
 
 -- | Runs the changes on the handle and the model, and compares every
 -- read of each new view, then of each view kept, after close.
