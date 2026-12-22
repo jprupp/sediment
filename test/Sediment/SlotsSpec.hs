@@ -24,6 +24,13 @@ spec = do
         BS.writeFile path (BS.replicate 12 0)
         writeInPlace path 3 [(1, "abc"), (3, "xyz")]
         BS.readFile path `shouldReturn` BS.concat [BS.replicate 3 0, "abc", BS.replicate 3 0, "xyz"]
+  describe "writeInPlace sizes" $
+    it "refuses a value that is not the size of a slot" $
+      withFolder $ \folder -> do
+        let path = folder </> "slots"
+        BS.writeFile path (BS.replicate 12 0)
+        writeInPlace path 3 [(1, "abcd")] `shouldThrow` anyIOException
+        BS.readFile path `shouldReturn` BS.replicate 12 0
   describe "the undo list" $ do
     it "writes its line, the bytes of the caller and each slot in 8 bytes" $
       encodeUndoList "undo 1\n" "hd" [1, 258] `shouldBe` "undo 1\nhd" <> hex "00000000000000010000000000000102"
@@ -33,6 +40,8 @@ spec = do
       decodeUndoList "undo 1\n" 2 "undo 2\nhd" `shouldSatisfy` isLeft
     it "refuses a list cut inside the bytes of the caller" $
       decodeUndoList "undo 1\n" 4 "undo 1\nhd" `shouldSatisfy` isLeft
+    it "refuses slots that end in stray bytes" $
+      decodeUndoList "undo 1\n" 2 (encodeUndoList "undo 1\n" "hd" [1] <> "abc") `shouldSatisfy` isLeft
   describe "replaceEnd" $ do
     it "writes bytes at an offset and cuts the file where they end" $
       withFolder $ \folder -> do

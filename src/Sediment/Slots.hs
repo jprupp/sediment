@@ -35,7 +35,7 @@ where
 
 import Control.Concurrent (getNumCapabilities)
 import Control.Concurrent.Async (forConcurrently_)
-import Control.Monad (forM_, replicateM)
+import Control.Monad (forM_, replicateM, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Builder (byteString, toLazyByteString, word64BE)
@@ -66,6 +66,9 @@ writeInPlace ::
   [(Word64, ByteString)] ->
   IO ()
 writeInPlace path size slots = do
+  forM_ slots $ \(slot, bytes) ->
+    when (BS.length bytes /= size) . ioError . userError $
+      path <> ": slot " <> show slot <> " has " <> show (BS.length bytes) <> " bytes, not " <> show size
   withFd path ReadOnly $ \descriptor ->
     readAhead descriptor size [size * fromIntegral slot | (slot, _) <- slots]
   parts <- getNumCapabilities
@@ -98,6 +101,8 @@ decodeUndoList line headerSize bytes
   where
     list = do
       header <- getBytes headerSize
-      count <- (`div` 8) <$> remaining
+      left <- remaining
+      when (left `mod` 8 /= 0) . fail $ "an undo list whose slots end in " <> show (left `mod` 8) <> " stray bytes"
+      let count = left `div` 8
       slots <- replicateM count (getBE @Word64)
       pure (header, slots)
