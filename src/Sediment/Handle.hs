@@ -1,0 +1,991 @@
+{-# LANGUAGE CApiFFI #-}
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE OverloadedRecordDot #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE NoFieldSelectors #-}
+
+-- |
+-- Module      : Sediment.Handle
+-- Copyright   : (c) JP Rupp
+-- License     : MIT
+-- Stability   : experimental
+-- Portability : POSIX
+--
+-- The handle of a folder and its views, with their insides: the fold
+-- (@Sediment.Settle@) needs those. A user imports "Sediment", which
+-- gives the same functions and keeps the types abstract.
+--
+-- == The folder
+--
+-- A folder holds a manifest ("Sediment.Manifest.Typed"), the files that
+-- it names, and @writer.lock@. The manifest names the settled step: the
+-- files hold every step up to it. The steps above it are in the recent
+-- layer, in memory only ("Sediment.Recent").
+--
+-- == Opening
+--
+-- 'open' takes @writer.lock@ (@flock@, exclusive, not waiting). A folder
+-- with no manifest is made empty: generation 0, a new seed, no step, and
+-- an empty file for each table. Otherwise the manifest is read, and a
+-- folder of another version, another @keep@ or other tables is refused.
+-- Then the folder is taken back to its manifest, as after a crash in a
+-- fold: each file of slots is cut to its count and its fills that the
+-- undo list names and that its bound hides are set back to empty
+-- ('Sediment.Slots.takeBack'); each array is cut to its count; the files
+-- that the manifest does not name are deleted, then the undo list. The
+-- layer starts empty on the manifest's step: the caller pushes again the
+-- steps above it.
+--
+-- == Views
+--
+-- A t'View' is the files of one manifest and one value of the layer. A
+-- push or a rollback makes a new layer, and publishes it with the same
+-- files, by one swap. A view is never changed: a request takes one
+-- ('current'), answers from it alone, and lets it go ('release'). The
+-- files of a manifest count their views, the handle's own included; a
+-- fold that publishes the files of a new manifest drops the handle's
+-- count of the old ones, and they close when the last view of them lets
+-- go. Reads take no lock: @pread@ at a place moves nothing.
+--
+-- Each change is one step that nothing can cut in two. A push or a
+-- rollback computes the new layer, then publishes it and retains the
+-- view that it gives in one STM transaction: no reader sees one without
+-- the other. The changes ('withWriter', 'close', 'publish', 'release')
+-- run under 'mask_', so an asynchronous exception (a kill) comes before
+-- a change or after it, never between the swap of the published value
+-- and the closes or counts that go with it. The folder on the drive
+-- changes only at 'open' (recovery, from the manifest and the undo list
+-- alone, never from a count held in memory) and in the fold, whose one
+-- commit is the rename of the manifest, after every file it names is
+-- synced.
+--
+-- == Reads
+--
+-- Each read gives the files' answer, then the layer's over it. A slot in
+-- the files is read with the bound of the manifest: a fill that a fold
+-- wrote and did not commit has a stamp at or above it and reads as
+-- empty, and the layer gives the true value. A run key combines the
+-- value of the base tier, of the recent tier and of the layer, older
+-- first, with the run's @combine@; an empty value is a key that is gone.
+module Sediment.Handle
+  ( -- * Options
+    Options (..),
+
+    -- * The handle
+    Sediment (..),
+    OpenFailure (..),
+    open,
+    close,
+    settled,
+
+    -- * Tables
+    ArrayTable (..),
+    SlotsTable (..),
+    IndexTable (..),
+    RunTable (..),
+    arrayTable,
+    slotsTable,
+    indexTable,
+    runTable,
+
+    -- * Changes
+    Recent.PushFailure (..),
+    push,
+    Recent.RollbackFailure (..),
+    rollback,
+
+    -- * Views
+    View (..),
+    current,
+    release,
+    viewStep,
+    count,
+    slotCount,
+    element,
+    slot,
+    candidates,
+    find,
+    range,
+    tag,
+
+    -- * Upkeep
+    Maintained (..),
+    FoldFailure (..),
+
+    -- * For the fold
+    Writer (..),
+    withWriter,
+    Published (..),
+    publishedNow,
+    publish,
+    Opened (..),
+    ArrayFile (..),
+    SlotsFile (..),
+    RunFile (..),
+    openFiles,
+    closeOpened,
+    floorOf,
+    manifestName,
+    undoName,
+    lockName,
+    isOurs,
+  )
+where
+
+import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar)
+import Control.Concurrent.STM (STM, TVar, atomically, newTVar, newTVarIO, readTVar, readTVarIO, throwSTM, writeTVar)
+import Control.Exception (IOException, mask_, onException, throwIO, try)
+import Control.Monad (forM, forM_, unless, when)
+import Data.Bits ((.|.))
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as BC
+import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
+import Data.Int (Int64)
+import Data.List (sort, sortOn)
+import Data.List qualified as List
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
+import Data.Maybe (maybeToList)
+import Data.Word (Word64)
+import Foreign.C.Error (Errno, eAGAIN, eINTR, eWOULDBLOCK, errnoToIOError, getErrno)
+import Foreign.C.Types (CInt (..))
+import Sediment.Array (recordsAt)
+import Sediment.Drive (removeDurably, syncFile, syncTogether, writeDurably)
+import Sediment.File (Expected (..), File (..), openPart)
+import Sediment.Fold (removeUnnamed)
+import Sediment.HashIndex (HashIndex (..), HashLayout (..), KeyCut (..), buildIndex, directoryBytes, indexSize, loadDirectory)
+import Sediment.HashIndex qualified as HashIndex
+import Sediment.Manifest (FileName, fileName, fileNameText)
+import Sediment.Manifest qualified as Lines
+import Sediment.Manifest.Typed (ArrayEntry (..), IndexEntry (..), Manifest (..), RunEntry (..), SlotsEntry (..), Tier (..), decodeManifest, encodeManifest, namedFiles)
+import Sediment.Recent (Recent, SlotRead (..))
+import Sediment.Recent qualified as Recent
+import Sediment.Run (FirstKeys, Span (..), blockOf, keysEnd, loadKeys)
+import Sediment.RunRecord (runRecordAt, runRecordSize)
+import Sediment.Schema
+import Sediment.Seeded (newSeed)
+import Sediment.Slots (SlotShape, UndoList (..), readSlots, readUndo, slotShape, takeBack)
+import System.Directory (createDirectoryIfMissing, doesFileExist)
+import System.FilePath (takeExtension, (</>))
+import System.IO.Error (ioeGetErrorString)
+import System.Posix.Files (fileSize, getFileStatus, setFileSize)
+import System.Posix.IO (OpenFileFlags (cloexec, creat), OpenMode (ReadWrite), closeFd, defaultFileFlags, openFd)
+import System.Posix.Types (Fd (..))
+
+-- * Options
+
+-- | How a folder is kept.
+data Options = Options
+  { -- | the steps that a fold leaves in the layer: the deepest rollback
+    -- that is always possible
+    keep :: !Int,
+    -- | the steps above @keep@ that make a fold due
+    foldEvery :: !Int,
+    -- | the bytes of the recent tiers above which a join is due
+    joinAbove :: !Int64
+  }
+  deriving (Eq, Show)
+
+-- * The handle
+
+-- | An open folder: one writer, any number of readers.
+data Sediment = Sediment
+  { folder :: !FilePath,
+    schema :: !Schema,
+    options :: !Options,
+    -- | @writer.lock@, held while the handle is open
+    lock :: !Fd,
+    -- | the changes, one at a time: push, rollback, close, and the steps
+    -- of a fold
+    writer :: !(MVar Writer),
+    -- | the current files and layer; 'Nothing' once closed
+    published :: !(TVar (Maybe Published))
+  }
+
+-- | What the changes share.
+data Writer = Writer
+  { closed :: !Bool,
+    -- | the newest step of a fold under way: a rollback below it is
+    -- @TooDeep@, since the fold writes it to the files
+    folding :: !(Maybe StepId)
+  }
+  deriving (Eq, Show)
+
+-- | The files and the layer that the next view gets.
+data Published = Published
+  { opened :: !Opened,
+    layer :: !Recent
+  }
+
+-- | The files of one manifest, open, and the count of their views.
+data Opened = Opened
+  { manifest :: !Manifest,
+    arrays :: !(Map Name ArrayFile),
+    slots :: !(Map Name SlotsFile),
+    -- | the tiers of each index, base first
+    indexes :: !(Map Name [HashIndex]),
+    -- | the tiers of each run, base first
+    runs :: !(Map Name [RunFile]),
+    descriptors :: ![Fd],
+    -- | the views of these files, the handle's own included: they close
+    -- when it reaches 0
+    readers :: !(TVar Int),
+    shut :: !(TVar Bool)
+  }
+
+-- | An array file and the count of its records in the manifest.
+data ArrayFile = ArrayFile
+  { file :: !(File IO),
+    count :: !Word64
+  }
+
+-- | A file of slots, with its count and bound in the manifest.
+data SlotsFile = SlotsFile
+  { file :: !(File IO),
+    shape :: !SlotShape,
+    count :: !Word64,
+    bound :: !Word64
+  }
+
+-- | A tier of a run: its file and its table of first keys.
+data RunFile = RunFile
+  { file :: !(File IO),
+    keys :: !FirstKeys
+  }
+
+-- | Why a folder was not opened.
+data OpenFailure
+  = -- | another handle holds @writer.lock@ of the folder
+    LockHeld !FilePath
+  | -- | @writer.lock@ could not be made or locked, and why
+    LockFailed !FilePath !String
+  | -- | the schema or the options cannot be, and why
+    BadSchema !String
+  | -- | the manifest is of another version of the format
+    OtherVersion !Int
+  | -- | the manifest cannot be read, and why
+    BadManifest !String
+  | -- | the folder keeps another count of steps: the folder's, then the
+    -- one given
+    OtherKeep !Int !Int
+  | -- | the folder holds other tables than the schema, and how
+    OtherSchema !String
+  | -- | a file that the manifest names cannot be taken back or opened, and
+    -- why
+    BadFiles !String
+  deriving (Eq, Show)
+
+-- | The name of the manifest in a folder.
+manifestName :: FilePath
+manifestName = "manifest"
+
+-- | The name of the undo list of a fold in a folder.
+undoName :: FilePath
+undoName = "undo"
+
+-- | The name of the lock of the writer in a folder.
+lockName :: FilePath
+lockName = "writer.lock"
+
+-- | Whether a name in a folder is a file that a folder's manifest names,
+-- or a temporary name of a durable write ('Sediment.Drive.writeDurably'):
+-- the files that the start deletes when no manifest names them.
+isOurs :: FilePath -> Bool
+isOurs name = takeExtension name `elem` [".arr", ".slt", ".idx", ".dir", ".run", ".keys", ".new"]
+
+-- | Opens a folder, made empty if it has no manifest, and takes it back
+-- to its manifest (the head of the module). The layer is empty, on the
+-- manifest's step ('settled'): the caller pushes the steps above it
+-- again.
+open :: FilePath -> Schema -> Options -> IO (Either OpenFailure Sediment)
+open folder schema options = case checkSchema schema options of
+  Left why -> pure (Left (BadSchema why))
+  Right () ->
+    try @IOException (createDirectoryIfMissing True folder) >>= \case
+      Left e -> pure (Left (LockFailed (folder </> lockName) (ioeGetErrorString e)))
+      Right () ->
+        takeLock (folder </> lockName) >>= \case
+          Left failure -> pure (Left failure)
+          Right fd -> do
+            result <- openLocked folder schema options fd `onException` closeFd fd
+            case result of
+              Left failure -> closeFd fd >> pure (Left failure)
+              Right sediment -> pure (Right sediment)
+
+openLocked :: FilePath -> Schema -> Options -> Fd -> IO (Either OpenFailure Sediment)
+openLocked folder schema options fd = do
+  let path = folder </> manifestName
+  there <- doesFileExist path
+  read' <-
+    if there
+      then
+        decodeManifest <$> BS.readFile path >>= \case
+          Left (Lines.OtherVersion version) -> pure (Left (OtherVersion version))
+          Left (Lines.Malformed why) -> pure (Left (BadManifest why))
+          Right manifest -> pure (Right manifest)
+      else either (Left . BadSchema) Right <$> createEmpty folder schema options
+  case read' >>= \manifest -> matches schema options manifest >> pure manifest of
+    Left failure -> pure (Left failure)
+    Right manifest ->
+      recover folder manifest >>= \case
+        Left why -> pure (Left (BadFiles why))
+        Right () ->
+          openFiles folder manifest >>= \case
+            Left why -> pure (Left (BadFiles why))
+            Right opened -> case Recent.empty schema (floorOf manifest) of
+              Left why -> closeOpened opened >> pure (Left (OtherSchema why))
+              Right layer -> do
+                writer <- newMVar Writer {closed = False, folding = Nothing}
+                published <- newTVarIO (Just Published {opened, layer})
+                pure (Right Sediment {folder, schema, options, lock = fd, writer, published})
+
+-- | Lets go of the folder: the handle's view of its files and
+-- @writer.lock@. Views still held stay readable until they are released.
+-- A second close does nothing; any other use of a closed handle throws.
+close :: Sediment -> IO ()
+close sediment = mask_ . modifyMVar_ sediment.writer $ \writer ->
+  if writer.closed
+    then pure writer
+    else do
+      shut <- atomically $ do
+        readTVar sediment.published >>= \case
+          Nothing -> pure Nothing
+          Just now -> do
+            writeTVar sediment.published Nothing
+            dropReader now.opened
+      mapM_ closeOpened shut
+      closeFd sediment.lock
+      pure writer {closed = True}
+
+-- | The settled step: the newest step in the files.
+settled :: Sediment -> IO (Maybe StepId)
+settled sediment = (\now -> (floorOf now.opened.manifest).step) <$> publishedNow sediment
+
+-- * Tables
+
+-- | An array of the schema, checked once.
+data ArrayTable = ArrayTable {name :: !Name, recordSize :: !Int}
+  deriving (Eq, Show)
+
+-- | A slots table of the schema, checked once.
+data SlotsTable = SlotsTable {name :: !Name, shape :: !SlotShape}
+  deriving (Eq, Show)
+
+-- | An index of the schema, checked once.
+data IndexTable = IndexTable {name :: !Name, keySize :: !Int}
+  deriving (Eq, Show)
+
+-- | A run of the schema, checked once.
+data RunTable = RunTable
+  { name :: !Name,
+    keySize :: !Int,
+    combine :: ByteString -> ByteString -> ByteString -> ByteString
+  }
+
+-- | The array of a name, if the schema has one.
+arrayTable :: Sediment -> Name -> Maybe ArrayTable
+arrayTable sediment wanted =
+  case [spec | spec <- sediment.schema.arrays, spec.name == wanted] of
+    spec : _ -> Just ArrayTable {name = spec.name, recordSize = spec.recordSize}
+    [] -> Nothing
+
+-- | The slots table of a name, if the schema has one.
+slotsTable :: Sediment -> Name -> Maybe SlotsTable
+slotsTable sediment wanted =
+  case [shape | spec <- sediment.schema.slots, spec.name == wanted, Right shape <- [slotShape spec.recordSize spec.stampSize]] of
+    shape : _ -> Just SlotsTable {name = wanted, shape}
+    [] -> Nothing
+
+-- | The index of a name, if the schema has one.
+indexTable :: Sediment -> Name -> Maybe IndexTable
+indexTable sediment wanted =
+  case [spec | spec <- sediment.schema.indexes, spec.name == wanted] of
+    spec : _ -> Just IndexTable {name = spec.name, keySize = spec.keySize}
+    [] -> Nothing
+
+-- | The run of a name, if the schema has one.
+runTable :: Sediment -> Name -> Maybe RunTable
+runTable sediment wanted =
+  case [spec | spec <- sediment.schema.runs, spec.name == wanted] of
+    spec : _ -> Just RunTable {name = spec.name, keySize = spec.keySize, combine = spec.combine}
+    [] -> Nothing
+
+-- * Changes
+
+-- | Runs a change with the writer's state, one change at a time, under
+-- 'mask_': a kill comes before it or after it. Throws on a closed handle.
+withWriter :: Sediment -> (Writer -> IO (Writer, a)) -> IO a
+withWriter sediment change = mask_ . modifyMVar sediment.writer $ \writer ->
+  if writer.closed then throwIO closedError else change writer
+
+-- | Puts one step on top of the layer and publishes the new view, which
+-- is given retained: 'release' it. The step's height is one above the
+-- newest, or 0 for an empty folder; its records fit the schema, and its
+-- tags are words that a manifest can hold.
+push :: Sediment -> Step -> IO (Either Recent.PushFailure View)
+push sediment step = withWriter sediment $ \writer -> do
+  now <- publishedNow sediment
+  case checkTags step >> Recent.push step now.layer of
+    Left failure -> pure (writer, Left failure)
+    Right layer -> (writer,) . Right <$> publishLayer sediment now layer
+
+-- | Drops the steps above a step of the layer, or above the settled
+-- step, and publishes the new view, given retained: 'release' it. Memory
+-- only. @TooDeep@ below the settled step, and below the newest
+-- step of a fold under way.
+rollback :: Sediment -> StepId -> IO (Either Recent.RollbackFailure View)
+rollback sediment target = withWriter sediment $ \writer -> do
+  now <- publishedNow sediment
+  case writer.folding of
+    Just newest | target.height < newest.height -> pure (writer, Left (Recent.TooDeep newest target))
+    _ -> case Recent.rollback target now.layer of
+      Left failure -> pure (writer, Left failure)
+      Right layer -> (writer,) . Right <$> publishLayer sediment now layer
+
+-- | Refuses a step whose hash or tags a manifest cannot hold, before the
+-- layer takes it: a fold would fail on it later.
+checkTags :: Step -> Either Recent.PushFailure ()
+checkTags step = do
+  when (BS.null step.id.hash) (Left (Recent.Malformed "the step has an empty hash"))
+  forM_ step.tags $ \(key, value) ->
+    unless (word key && word value) . Left . Recent.Malformed $
+      "the tag " <> show key <> " has a key or a value that is not one word of the bytes 0x21 to 0x7e"
+  where
+    word bytes = not (BS.null bytes) && BS.all (\b -> b >= 0x21 && b <= 0x7e) bytes
+
+-- | Publishes a new layer on the files of the current view, and gives a
+-- view of it, retained.
+publishLayer :: Sediment -> Published -> Recent -> IO View
+publishLayer sediment now layer = atomically $ do
+  writeTVar sediment.published (Just Published {opened = now.opened, layer})
+  retain now.opened layer
+
+-- | What is published now. Throws on a closed handle.
+publishedNow :: Sediment -> IO Published
+publishedNow sediment = readTVarIO sediment.published >>= maybe (throwIO closedError) pure
+
+-- | Publishes new files and a new layer, for a fold: call it in
+-- 'withWriter'. The new files come from 'openFiles', with the count of
+-- the handle's own view. When they are other files than those published,
+-- the handle's view of those is dropped, and they close when their last
+-- view lets go.
+publish :: Sediment -> Published -> IO ()
+publish sediment new = mask_ $ do
+  shut <- atomically $ do
+    readTVar sediment.published >>= \case
+      Nothing -> throwSTM closedError
+      Just old -> do
+        writeTVar sediment.published (Just new)
+        if old.opened.readers == new.opened.readers then pure Nothing else dropReader old.opened
+  mapM_ closeOpened shut
+
+closedError :: IOError
+closedError = userError "Sediment: the handle is closed"
+
+-- * Upkeep
+
+-- | What a call of @maintain@ did.
+data Maintained
+  = -- | nothing was due
+    Idle
+  | -- | a fold wrote so many of the oldest steps to the files
+    Folded !Int
+  | -- | a join merged the recent tier of a table into its base tier
+    Joined !Name
+  deriving (Eq, Show)
+
+-- | Why a fold or a join failed, in words. The folder is left as its
+-- manifest says: the next 'open' takes it back.
+newtype FoldFailure = FoldFailure String
+  deriving (Eq, Show)
+
+-- * Views
+
+-- | The files of a manifest and a value of the layer. Never changed.
+data View = View
+  { opened :: !Opened,
+    layer :: !Recent,
+    -- | whether the view still holds its files
+    held :: !(TVar Bool)
+  }
+
+-- | Counts one more view of files, of a layer on them.
+retain :: Opened -> Recent -> STM View
+retain opened layer = do
+  readTVar opened.readers >>= writeTVar opened.readers . (+ 1)
+  held <- newTVar True
+  pure View {opened, layer, held}
+
+-- | Counts one view of files fewer: the files, when it was the last.
+dropReader :: Opened -> STM (Maybe Opened)
+dropReader opened = do
+  readers <- subtract 1 <$> readTVar opened.readers
+  writeTVar opened.readers readers
+  pure (if readers == 0 then Just opened else Nothing)
+
+-- | The current view, retained: 'release' it when its reads are done.
+-- Throws on a closed handle.
+current :: Sediment -> IO View
+current sediment = atomically $ do
+  readTVar sediment.published >>= \case
+    Nothing -> throwSTM closedError
+    Just now -> retain now.opened now.layer
+
+-- | Lets a view go. The files of a manifest that a fold replaced close
+-- when their last view lets go. A second release of a view does nothing.
+release :: View -> IO ()
+release view = mask_ $ do
+  shut <- atomically $ do
+    readTVar view.held >>= \case
+      False -> pure Nothing
+      True -> writeTVar view.held False >> dropReader view.opened
+  mapM_ closeOpened shut
+
+-- | Closes the files, once.
+closeOpened :: Opened -> IO ()
+closeOpened opened = do
+  first <- atomically $ readTVar opened.shut >>= \was -> writeTVar opened.shut True >> pure (not was)
+  when first (mapM_ closeFd opened.descriptors)
+
+-- | The newest step of a view: of its layer, or the settled one.
+viewStep :: View -> Maybe StepId
+viewStep view = Recent.top view.layer
+
+-- | The records of an array, in the files and the layer.
+count :: View -> ArrayTable -> Word64
+count view table = Recent.arrayCount view.layer table.name
+
+-- | The slots of a slots table, in the files and the layer.
+slotCount :: View -> SlotsTable -> Word64
+slotCount view table = Recent.slotCount view.layer table.name
+
+-- | The bytes of at most so many records of an array, from the record of
+-- a number: fewer at the end.
+element :: View -> ArrayTable -> Word64 -> Int -> IO ByteString
+element view table from wanted = do
+  let array = tableIn "array" view.opened.arrays table.name
+      n = fromIntegral (max 0 wanted) :: Word64
+      inFiles
+        | from >= array.count = 0
+        | otherwise = min n (array.count - from)
+  fromFiles <-
+    if inFiles == 0
+      then pure BS.empty
+      else recordsAt array.file table.recordSize (fromIntegral from) (fromIntegral inFiles)
+  pure (fromFiles <> Recent.elements view.layer table.name from wanted)
+
+-- | At most so many slots from the slot of a number, fewer at the end:
+-- 'Nothing' for a slot empty for this view. A slot that a step of the
+-- layer filled has its record; one in the files is read with the bound
+-- of the manifest, so a fill that the manifest does not hold is empty.
+slot :: View -> SlotsTable -> Word64 -> Int -> IO [Maybe ByteString]
+slot view table from wanted = do
+  let slots = tableIn "slots table" view.opened.slots table.name
+      total = Recent.slotCount view.layer table.name
+      n = fromIntegral (max 0 wanted) :: Word64
+      inView
+        | from >= total = 0
+        | otherwise = min n (total - from)
+      inFiles
+        | from >= slots.count = 0
+        | otherwise = min inView (slots.count - from)
+  fromFiles <-
+    if inFiles == 0
+      then pure []
+      else readSlots slots.file slots.shape slots.bound from (fromIntegral inFiles)
+  when (fromIntegral (length fromFiles) /= inFiles) . throwIO . userError $
+    "Sediment: the file of the slots " <> BC.unpack table.name <> " ends before the count of its manifest"
+  pure (zipWith pick (take (fromIntegral inView) [from ..]) (map Just fromFiles <> repeat Nothing))
+  where
+    pick number inFile = case Recent.slot view.layer table.name number of
+      Filled record -> Just record
+      InFiles -> maybe Nothing id inFile
+      Unfilled -> Nothing
+      Beyond -> Nothing
+
+-- | The payloads of a key of an index: of the base tier, the recent tier
+-- and the layer, oldest first. They are candidates: the caller confirms
+-- each. None for a key of another size.
+candidates :: View -> IndexTable -> ByteString -> IO [ByteString]
+candidates view table key
+  | BS.length key /= table.keySize = pure []
+  | otherwise = do
+      fromFiles <- forM (tableIn "index" view.opened.indexes table.name) $ \index ->
+        HashIndex.candidates index key >>= either (throwIO . userError . (("Sediment: the index " <> BC.unpack table.name <> ": ") <>)) pure
+      pure (concat fromFiles <> Recent.candidates view.layer table.name key)
+
+-- | The value of a key of a run: the values of the base tier, the recent
+-- tier and the layer combined, older first. 'Nothing' when no tier has
+-- the key, when it is gone (an empty value), and for a key of another
+-- size.
+find :: View -> RunTable -> ByteString -> IO (Maybe ByteString)
+find view table key
+  | BS.length key /= table.keySize = pure Nothing
+  | otherwise = do
+      fromFiles <- concat <$> mapM (\run -> valuesIn table.keySize run key) (tableIn "run" view.opened.runs table.name)
+      pure (combined table key (fromFiles <> maybeToList (Recent.find view.layer table.name key)))
+
+-- | The values of a key, older first, as one: 'Nothing' for none, or for
+-- an empty value, a key that is gone.
+combined :: RunTable -> ByteString -> [ByteString] -> Maybe ByteString
+combined table key = \case
+  [] -> Nothing
+  value : values -> case List.foldl' (table.combine key) value values of
+    gone | BS.null gone -> Nothing
+    result -> Just result
+
+-- | The values of the records of a key in a tier, in their order: one
+-- read, of the block of the key.
+valuesIn :: Int -> RunFile -> ByteString -> IO [ByteString]
+valuesIn keySize run key = case blockOf run.keys key of
+  Nothing -> pure []
+  Just block -> do
+    bytes <- run.file.range block.offset block.size
+    either (throwIO . userError . ("Sediment: a run: " <>)) pure (walk bytes 0)
+  where
+    walk bytes at
+      | at >= BS.length bytes = Right []
+      | otherwise = do
+          (other, value, size) <- runRecordAt keySize bytes at
+          case compare other key of
+            LT -> walk bytes (at + size)
+            EQ -> (value :) <$> walk bytes (at + size)
+            GT -> Right []
+
+-- | The keys of a run from a key up, in key order, each with its value
+-- as 'find' gives it; keys that are gone are left out. The answer is a
+-- pull: each call gives the next key, or 'Nothing' at the end. It reads
+-- the tiers of the view a few blocks at a time, as it goes, and holds
+-- the view's files: pull from it only while the view is held.
+range :: View -> RunTable -> ByteString -> IO (IO (Maybe (ByteString, ByteString)))
+range view table from = do
+  tiers <- mapM (fileCursor table.keySize from) (tableIn "run" view.opened.runs table.name)
+  rest <- newIORef (Recent.range view.layer table.name from)
+  let fromLayer = do
+        readIORef rest >>= \case
+          [] -> pure Nothing
+          pair : more -> writeIORef rest more >> pure (Just pair)
+  sources <- mapM source (tiers <> [fromLayer])
+  let next = do
+        heads <- mapM (\(headOf, _) -> readIORef headOf) sources
+        case [key | Just (key, _) <- heads] of
+          [] -> pure Nothing
+          keys -> do
+            let key = minimum keys
+            values <- concat <$> mapM (taking key) sources
+            maybe next (\value -> pure (Just (key, value))) (combined table key values)
+  pure next
+  where
+    source pull = pull >>= newIORef >>= \headOf -> pure (headOf, pull)
+    taking key (headOf, pull) =
+      readIORef headOf >>= \case
+        Just (other, value) | other == key -> do
+          pull >>= writeIORef headOf
+          (value :) <$> taking key (headOf, pull)
+        _ -> pure []
+
+-- | The records of a tier from the first key not below a key, one by
+-- one: a pull.
+fileCursor :: Int -> ByteString -> RunFile -> IO (IO (Maybe (ByteString, ByteString)))
+fileCursor keySize from run = do
+  -- The place of the first byte of the buffer, and the buffer
+  state <- newIORef (maybe 0 (\block -> block.offset) (blockOf run.keys from), BS.empty)
+  let next = do
+        (at, buffer) <- readIORef state
+        if at >= end
+          then pure Nothing
+          else do
+            headed <- filled at buffer (keySize + 10)
+            let size = runRecordSize keySize headed 0
+            whole <- filled at headed size
+            case runRecordAt keySize whole 0 of
+              Left why -> throwIO (userError ("Sediment: a run: " <> why))
+              Right (key, value, used) -> do
+                writeIORef state (at + used, BS.drop used whole)
+                if key < from then next else pure (Just (key, value))
+  pure next
+  where
+    end = keysEnd run.keys
+    -- The buffer with at least so many bytes, or up to the end of the file
+    filled at buffer wanted
+      | BS.length buffer >= wanted || at + BS.length buffer >= end = pure buffer
+      | otherwise = do
+          more <- run.file.range (at + BS.length buffer) (max 16384 (wanted - BS.length buffer))
+          if BS.null more then pure buffer else filled at (buffer <> more) wanted
+
+-- | The newest value of a tag: of the layer's steps, or the manifest's.
+tag :: View -> ByteString -> Maybe ByteString
+tag view key = case Recent.tag view.layer key of
+  Just value -> Just value
+  Nothing -> List.lookup key view.opened.manifest.tags
+
+-- | A table of a view by its name. A table of the schema is always
+-- there: a missing one comes from the table of another folder.
+tableIn :: String -> Map Name a -> Name -> a
+tableIn what tables name = case Map.lookup name tables of
+  Just found -> found
+  Nothing -> error ("Sediment: the " <> what <> " " <> show name <> " is of another folder's schema")
+
+-- * The files of a manifest
+
+-- | The floor of the layer on the files of a manifest.
+floorOf :: Manifest -> Recent.Floor
+floorOf manifest =
+  Recent.Floor
+    { step = (\(height, hash) -> StepId height hash) <$> manifest.step,
+      counts = Map.fromList [(entry.name, entry.count) | entry <- manifest.arrays],
+      slotCounts = Map.fromList [(entry.name, entry.count) | entry <- manifest.slots],
+      bounds = Map.fromList [(entry.name, entry.bound) | entry <- manifest.slots]
+    }
+
+-- | Opens the files that a manifest names, for reads: each array and
+-- file of slots at least as long as its counts (a fold may have added
+-- past them), each index and run of its exact size, with their
+-- directories and tables of first keys in memory. The count of views is
+-- 1, the handle's own. A failure closes what it opened, and says which
+-- file and why.
+openFiles :: FilePath -> Manifest -> IO (Either String Opened)
+openFiles folder manifest = do
+  descriptors <- newIORef []
+  let opening :: (FilePath, Expected) -> IO (File IO)
+      opening part =
+        openPart part >>= \case
+          Left (path, why) -> throwIO (userError (path <> ": " <> why))
+          Right (fd, file) -> modifyIORef' descriptors (fd :) >> pure file
+      pathOf name = folder </> fileNameText name
+      bytesOf records size = fromIntegral records * size
+      tiers named = sortOn (\entry -> entry.tier) . filter (\entry -> entry.name == named)
+      attempt = do
+        arrays <- forM manifest.arrays $ \entry -> do
+          file <- opening (pathOf entry.file, AtLeast (bytesOf entry.count entry.recordSize))
+          pure (entry.name, ArrayFile {file, count = entry.count})
+        slots <- forM manifest.slots $ \entry -> do
+          shape <- either (throwIO . userError) pure (slotShape entry.recordSize entry.stampSize)
+          file <- opening (pathOf entry.file, AtLeast (bytesOf entry.count entry.recordSize))
+          pure (entry.name, SlotsFile {file, shape, count = entry.count, bound = entry.bound})
+        indexes <- forM (unique [entry.name | entry <- manifest.indexes]) $ \name ->
+          fmap (name,) . forM (tiers name manifest.indexes) $ \entry -> do
+            let layout = HashLayout {bucketBits = entry.bucketBits, payloadSize = entry.payload, cut = if entry.seeded then Seeded manifest.seed else AsIs}
+            bytes <- BS.readFile (pathOf entry.directory)
+            directory <- either (throwIO . userError . ((pathOf entry.directory <> ": ") <>)) pure (loadDirectory layout bytes)
+            when (indexSize directory /= bytesOf entry.count (2 + entry.payload)) . throwIO . userError $
+              pathOf entry.directory <> ": the directory is not of the " <> show entry.count <> " records of the manifest"
+            file <- opening (pathOf entry.file, Exactly (indexSize directory))
+            pure HashIndex {directory, file}
+        runs <- forM (unique [entry.name | entry <- manifest.runs]) $ \name ->
+          fmap (name,) . forM (tiers name manifest.runs) $ \entry -> do
+            bytes <- BS.readFile (pathOf entry.keys)
+            keys <- either (throwIO . userError . ((pathOf entry.keys <> ": ") <>)) pure (loadKeys entry.keySize (fromIntegral entry.count) bytes)
+            file <- opening (pathOf entry.file, Exactly (fromIntegral entry.count))
+            pure RunFile {file, keys}
+        fds <- readIORef descriptors
+        readers <- newTVarIO 1
+        shut <- newTVarIO False
+        pure
+          Opened
+            { manifest,
+              arrays = Map.fromList arrays,
+              slots = Map.fromList slots,
+              indexes = Map.fromList indexes,
+              runs = Map.fromList runs,
+              descriptors = fds,
+              readers,
+              shut
+            }
+  try @IOException attempt >>= \case
+    Right opened -> pure (Right opened)
+    Left e -> do
+      readIORef descriptors >>= mapM_ closeFd
+      pure (Left (show e))
+  where
+    unique = map head' . List.group . sort
+    head' = \case
+      name : _ -> name
+      [] -> BS.empty
+
+-- * Opening
+
+-- | Checks a schema and options before the folder is touched.
+checkSchema :: Schema -> Options -> Either String ()
+checkSchema schema options = do
+  unless (options.keep >= 0) (Left "keep is below 0")
+  unless (options.foldEvery >= 1) (Left "foldEvery is below 1")
+  unless (options.joinAbove >= 0) (Left "joinAbove is below 0")
+  forM_ (allNames schema) $ \(kind, name) ->
+    unless (not (BS.null name) && BC.all nameByte name) . Left $
+      "the " <> kind <> " " <> show name <> " has a name that is not letters, digits, - and _"
+  forM_ schema.slots $ \spec -> either (Left . (("the slots " <> show spec.name <> ": ") <>)) (const (Right ())) (slotShape spec.recordSize spec.stampSize)
+  forM_ schema.indexes $ \spec -> do
+    unless (spec.fingerprint == 2) . Left $
+      "the index " <> show spec.name <> " has a fingerprint of " <> show spec.fingerprint <> " bytes: this version keeps 2"
+    unless (spec.seeded || spec.keySize >= 8) . Left $
+      "the index " <> show spec.name <> " takes its keys as they are, and they have fewer than 8 bytes: make it seeded"
+  -- The checks of the layer: names twice, sizes below 1
+  () <$ Recent.empty schema (emptyFloor schema)
+  where
+    nameByte c = c `elem` ['a' .. 'z'] || c `elem` ['A' .. 'Z'] || c `elem` ['0' .. '9'] || c `elem` ("-_" :: String)
+
+allNames :: Schema -> [(String, Name)]
+allNames schema =
+  [("array", spec.name) | spec <- schema.arrays]
+    <> [("slots", spec.name) | spec <- schema.slots]
+    <> [("index", spec.name) | spec <- schema.indexes]
+    <> [("run", spec.name) | spec <- schema.runs]
+
+emptyFloor :: Schema -> Recent.Floor
+emptyFloor schema =
+  Recent.Floor
+    { step = Nothing,
+      counts = Map.fromList [(spec.name, 0) | spec <- schema.arrays],
+      slotCounts = Map.fromList [(spec.name, 0) | spec <- schema.slots],
+      bounds = Map.fromList [(spec.name, 0) | spec <- schema.slots]
+    }
+
+-- | Whether a manifest is of the schema and the options: the same keep,
+-- and the same tables of the same sizes, each index and run with a base
+-- tier.
+matches :: Schema -> Options -> Manifest -> Either OpenFailure ()
+matches schema options manifest = do
+  unless (manifest.keep == options.keep) (Left (OtherKeep manifest.keep options.keep))
+  either (Left . OtherSchema) Right $ do
+    same "arrays" [(spec.name, spec.recordSize) | spec <- schema.arrays] [(entry.name, entry.recordSize) | entry <- manifest.arrays]
+    same "slots" [(spec.name, spec.recordSize, spec.stampSize) | spec <- schema.slots] [(entry.name, entry.recordSize, entry.stampSize) | entry <- manifest.slots]
+    same "indexes" [spec.name | spec <- schema.indexes] (List.nub [entry.name | entry <- manifest.indexes])
+    same "runs" [spec.name | spec <- schema.runs] (List.nub [entry.name | entry <- manifest.runs])
+    forM_ schema.indexes $ \spec -> do
+      let entries = [entry | entry <- manifest.indexes, entry.name == spec.name]
+      unless (any (\entry -> entry.tier == Base) entries) (Left ("the index " <> show spec.name <> " has no base tier"))
+      forM_ entries $ \entry ->
+        unless ((entry.fingerprint, entry.payload, entry.seeded) == (spec.fingerprint, spec.payload, spec.seeded)) . Left $
+          "the index " <> show spec.name <> " of the folder has another fingerprint, payload or seeding"
+    forM_ schema.runs $ \spec -> do
+      let entries = [entry | entry <- manifest.runs, entry.name == spec.name]
+      unless (any (\entry -> entry.tier == Base) entries) (Left ("the run " <> show spec.name <> " has no base tier"))
+      forM_ entries $ \entry ->
+        unless (entry.keySize == spec.keySize) (Left ("the run " <> show spec.name <> " of the folder has keys of another size"))
+  where
+    same :: (Ord a, Show a) => String -> [a] -> [a] -> Either String ()
+    same what wanted found =
+      unless (sort wanted == sort found) . Left $
+        "the " <> what <> " of the folder are " <> show (sort found) <> ", and those of the schema " <> show (sort wanted)
+
+-- | Makes an empty folder: an empty file for each table, then the
+-- manifest of generation 0 with a new seed and no step, whose durable
+-- write commits it. The manifest, or why a name cannot be a file.
+createEmpty :: FilePath -> Schema -> Options -> IO (Either String Manifest)
+createEmpty folder schema options = do
+  seed <- newSeed
+  case build seed of
+    Left why -> pure (Left why)
+    Right (manifest, files) -> do
+      forM_ files $ \(name, bytes) -> BS.writeFile (folder </> fileNameText name) bytes
+      syncTogether folder (map (fileNameText . fst) files)
+      case encodeManifest manifest of
+        Left why -> pure (Left why)
+        Right bytes -> Right manifest <$ writeDurably (folder </> manifestName) bytes
+  where
+    build seed = do
+      arrays <- forM schema.arrays $ \spec -> do
+        file <- named spec.name ".arr"
+        pure (ArrayEntry {name = spec.name, file, recordSize = spec.recordSize, count = 0}, [(file, BS.empty)])
+      slots <- forM schema.slots $ \spec -> do
+        file <- named spec.name ".slt"
+        pure (SlotsEntry {name = spec.name, file, recordSize = spec.recordSize, stampSize = spec.stampSize, count = 0, bound = 0}, [(file, BS.empty)])
+      indexes <- forM schema.indexes $ \spec -> do
+        file <- named spec.name ".0.idx"
+        directory <- named spec.name ".0.dir"
+        let layout = HashLayout {bucketBits = 0, payloadSize = spec.payload, cut = if spec.seeded then Seeded seed else AsIs}
+        (bytes, built) <- buildIndex layout BS.empty
+        pure
+          ( IndexEntry {name = spec.name, tier = Base, file, directory, bucketBits = 0, fingerprint = spec.fingerprint, payload = spec.payload, count = 0, seeded = spec.seeded},
+            [(file, bytes), (directory, directoryBytes built)]
+          )
+      runs <- forM schema.runs $ \spec -> do
+        file <- named spec.name ".0.run"
+        keys <- named spec.name ".0.keys"
+        pure (RunEntry {name = spec.name, tier = Base, file, keys, keySize = spec.keySize, count = 0}, [(file, BS.empty), (keys, BS.empty)])
+      let manifest =
+            Manifest
+              { generation = 0,
+                seed,
+                keep = options.keep,
+                step = Nothing,
+                arrays = map fst arrays,
+                slots = map fst slots,
+                indexes = map fst indexes,
+                runs = map fst runs,
+                tags = []
+              }
+      pure (manifest, concatMap snd arrays <> concatMap snd slots <> concatMap snd indexes <> concatMap snd runs)
+    named :: Name -> String -> Either String FileName
+    named name suffix = maybe (Left ("no file can be named after " <> show name)) Right (fileName (BC.unpack name <> suffix))
+
+-- | Takes a folder back to its manifest (the head of the module): the
+-- fills of the undo list that the bounds hide and the slots past the
+-- counts, the records of the arrays past their counts, the files that
+-- the manifest does not name, then the undo list.
+recover :: FilePath -> Manifest -> IO (Either String ())
+recover folder manifest =
+  try @IOException steps >>= \case
+    Left e -> pure (Left (show e))
+    Right result -> pure result
+  where
+    pathOf name = folder </> fileNameText name
+    steps =
+      readUndo (folder </> undoName) >>= \case
+        Left why -> pure (Left why)
+        Right undo -> do
+          let named name = maybe [] (\list -> concat [slots | (table, slots) <- list.filled, table == name]) undo
+          backs <- forM manifest.slots $ \entry -> case slotShape entry.recordSize entry.stampSize of
+            Left why -> pure (Left why)
+            Right shape -> fmap (const ()) <$> takeBack (pathOf entry.file) shape entry.count entry.bound (named entry.name)
+          cuts <- forM manifest.arrays $ \entry -> cutTo (pathOf entry.file) (fromIntegral entry.count * entry.recordSize)
+          case sequence_ backs >> sequence_ cuts of
+            Left why -> pure (Left why)
+            Right () -> do
+              let names = map fileNameText (namedFiles manifest)
+              removeUnnamed folder isOurs (pure (Just names)) names
+              removeDurably (folder </> undoName)
+              pure (Right ())
+    cutTo path bytes = do
+      size <- fromIntegral . fileSize <$> getFileStatus path
+      case compare size bytes of
+        LT -> pure (Left (path <> ": " <> show size <> " bytes, fewer than the " <> show bytes <> " of the counts of the manifest"))
+        GT -> Right () <$ (setFileSize path (fromIntegral bytes) >> syncFile path)
+        EQ -> pure (Right ())
+
+-- * The lock
+
+-- | Takes @writer.lock@: @flock(LOCK_EX | LOCK_NB)@ on the file, made if
+-- missing. The system lets it go when its descriptor closes, also when
+-- the process dies. Not a lock of @fcntl@: a second lock of the same
+-- process would not meet it.
+takeLock :: FilePath -> IO (Either OpenFailure Fd)
+takeLock path =
+  try @IOException (openFd path ReadWrite defaultFileFlags {creat = Just 0o644, cloexec = True}) >>= \case
+    Left e -> pure (Left (LockFailed path (ioeGetErrorString e)))
+    Right fd ->
+      flockNow fd >>= \case
+        Nothing -> pure (Right fd)
+        Just errno -> do
+          closeFd fd
+          pure . Left $
+            if errno `elem` [eWOULDBLOCK, eAGAIN]
+              then LockHeld path
+              else LockFailed path (ioeGetErrorString (errnoToIOError "flock" errno Nothing (Just path)))
+
+-- | @flock(LOCK_EX | LOCK_NB)@ on a descriptor: 'Nothing' once it holds,
+-- or the error of the system. A signal during the call makes it again.
+flockNow :: Fd -> IO (Maybe Errno)
+flockNow fd@(Fd raw) = do
+  result <- c_flock raw (lockExclusive .|. lockNonBlocking)
+  if result == 0
+    then pure Nothing
+    else getErrno >>= \errno -> if errno == eINTR then flockNow fd else pure (Just errno)
+
+foreign import capi unsafe "sys/file.h flock" c_flock :: CInt -> CInt -> IO CInt
+
+foreign import capi "sys/file.h value LOCK_EX" lockExclusive :: CInt
+
+foreign import capi "sys/file.h value LOCK_NB" lockNonBlocking :: CInt

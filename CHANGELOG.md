@@ -46,3 +46,12 @@ and this project adheres to the
   as many steps. `push` (the next height only), `rollback` (`TooDeep` below
   the floor), `takeOldest` (what a fold writes, combined per key), and reads of
   array records, slots, index candidates and run keys, combined older first.
+- `Sediment`, the handle of a folder (`Sediment.Handle` holds its insides, for
+  the fold): `open` takes `writer.lock`, makes a new folder empty or refuses one
+  of another version, keep or schema, and takes the folder back to its manifest
+  (the undo list, the counts, the files that no manifest names); `push` and
+  `rollback` publish a new view in one swap; `current` and `release` count the
+  views of a manifest's files, which close with the last one; reads over the
+  files and the layer through tables checked once by name. `maintain` answers
+  `Idle` until the fold comes. `Sediment.RunRecord` writes and reads the
+  records of a sorted run.

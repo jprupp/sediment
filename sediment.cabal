@@ -40,12 +40,14 @@ source-repository head
 
 library
   exposed-modules:
+      Sediment
       Sediment.Array
       Sediment.Buckets
       Sediment.CacheFirst
       Sediment.Drive
       Sediment.File
       Sediment.Fold
+      Sediment.Handle
       Sediment.HashIndex
       Sediment.Join
       Sediment.Manifest
@@ -54,6 +56,7 @@ library
       Sediment.Parallel
       Sediment.Recent
       Sediment.Run
+      Sediment.RunRecord
       Sediment.Schema
       Sediment.Seeded
       Sediment.Slots
@@ -97,6 +100,7 @@ test-suite spec
       Sediment.FileSpec
       Sediment.Folder
       Sediment.FoldSpec
+      Sediment.HandleSpec
       Sediment.HashIndexSpec
       Sediment.Hex
       Sediment.Manifest.TypedSpec
@@ -110,6 +114,7 @@ test-suite spec
       Sediment.SortSpec
       Sediment.TasksSpec
       Sediment.VlqSpec
+      Sediment.Written
       Paths_sediment
   hs-source-dirs:
       test

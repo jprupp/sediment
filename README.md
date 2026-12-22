@@ -14,6 +14,8 @@ which serves the Bitcoin block chain from it. It knows nothing of Bitcoin.
 
 | Module | What it holds |
 | --- | --- |
+| `Sediment` | The handle of a folder: open with its recovery, push, rollback, views counted and released, and reads that give the files' answer and the layer's over it. `Sediment.Handle` holds its insides, for the fold. |
+| `Sediment.RunRecord` | A record of a sorted run: its key, the length of its value and the value; an empty value is a key that is gone. |
 | `Sediment.Array` | Records of a fixed size, the record at number N at N × size. |
 | `Sediment.Slots` | Slots of a fixed size filled once in place. Each starts with a stamp, and a view sees only the slots stamped below its bound. The undo list written before the fills lets a start after a crash take back what a fold did not commit. |
 | `Sediment.HashIndex` | A hash index: a key gives the few payloads whose 2-byte fingerprints match in its bucket. The directory of the buckets stays in memory. |
