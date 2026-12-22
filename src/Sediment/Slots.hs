@@ -1,3 +1,8 @@
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE OverloadedRecordDot #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE NoFieldSelectors #-}
+
 -- |
 -- Module      : Sediment.Slots
 -- Copyright   : (c) JP Rupp
@@ -6,9 +11,9 @@
 -- Portability : POSIX
 --
 -- A file of slots: records of one size, each empty when it is added and
--- filled once, later, in place. In haskoin-indexer, the spender of each
--- output is such a slot: an output is added with no spender, and the
--- block that spends it fills its slot.
+-- filled once, later, in place. In haskoin-indexer and haskoin-store, the
+-- spender of each output is such a slot: an output is added with no
+-- spender, and the block that spends it fills its slot.
 --
 -- == The problem
 --
@@ -16,18 +21,92 @@
 -- that stops after some fills and before its manifest leaves them there,
 -- for blocks that the manifest does not hold.
 --
--- == The design
+-- == Stamps and bounds
 --
--- Before its fills, a fold writes its undo list ('encodeUndoList'): the
--- numbers of the slots that it fills. A fold that finds an undo list of
--- a fold that did not commit empties those slots again before it does
--- anything else. Readers keep the newer fills in memory, in the recent
--- layer, and look there first, so a fill that a fold has written but not
--- committed gives no answer that the recent layer does not give too.
+-- A slot record starts with a /stamp/: a number of @stampSize@ bytes,
+-- least significant first, that the caller chooses so that it grows with
+-- age. For the spenders it is the number of the spending transaction. All
+-- bytes @ff@ is the empty stamp ('emptyStamp'): an empty slot is all
+-- @ff@ ('emptyRecord'). The manifest holds a /bound/ for each file of
+-- slots, and a view takes a slot as filled only if its stamp is below the
+-- bound of that view ('visibleSlot', 'readSlots'). A fold fills slots
+-- only with stamps at or above the bound of the manifest before it
+-- ('fillSteps' checks it), and commits a bound above them. So a fill
+-- that a fold has written but not committed reads as empty to every view
+-- of the manifest before it, and the recent layer gives the true value.
+--
+-- == The fold and the crash
+--
+-- A fold grows each file by the slots of its new records ('growSlots'),
+-- past the count of the manifest. Then it writes its undo list, a t'UndoList':
+-- the generation that it will commit and the numbers of the slots that it
+-- fills; then the fills; then it has the system write them to the drive
+-- ('fillSteps', 'fillForFold'). The rename of the manifest commits.
+--
+-- At the next start after a crash, each file of slots is taken back to
+-- its manifest ('takeBack'): cut to its count, and each slot that the
+-- undo list names and whose stamp is at or above the bound of the
+-- manifest set back to empty. A fill whose manifest was committed has a
+-- stamp below the new bound, and stays. Then the caller deletes the
+-- undo list. Why take the fills back, when the next fold would write
+-- them again: after a restart the chain above the settled step may
+-- differ, the next fold may hold other blocks, and a fill that it does
+-- not write again would become a false spender once the bound passes its
+-- stamp.
+--
+-- == A torn fill reads as empty
+--
+-- A crash in the middle of the write of a record can leave any mix of its
+-- old and its new bytes. The old bytes of a filled slot are all @ff@, the
+-- largest byte. Say the new stamp is @s@, of bytes @s_0 … s_(k-1)@, and
+-- the torn stamp is @t@, of bytes @t_i@ each either @ff@ or @s_i@. Then
+-- @t_i >= s_i@ for each @i@, so
+--
+-- > t = Σ t_i · 256^i  >=  Σ s_i · 256^i = s  >=  bound
+--
+-- where the last step holds because the fold fills only stamps at or
+-- above the bound of the manifest before it. So a torn fill is never
+-- visible to a view of that manifest, and 'takeBack' sets it back to
+-- empty. The bytes of the record past its stamp may be torn too: they are
+-- never read for a slot whose stamp hides it, and 'takeBack' writes the
+-- whole record. The tests of the package tear fills at random.
+--
+-- == In haskoin-indexer
+--
+-- The indexer fills its spenders with 'writeInPlace' and keeps an undo
+-- list of its own ('encodeUndoList'), from before the stamps.
 module Sediment.Slots
-  ( writeInPlace,
+  ( -- * The shape of a slot and its stamp
+    SlotShape (recordSize, stampSize),
+    slotShape,
+    emptyStamp,
+    emptyRecord,
+    stampOf,
+    encodeStamp,
+    visibleSlot,
 
-    -- * The undo list
+    -- * Reading slots for a view
+    readSlots,
+
+    -- * Growing a file of slots
+    growSlots,
+
+    -- * Filling slots for a fold
+    TableFills (..),
+    UndoList (..),
+    encodeUndo,
+    decodeUndo,
+    readUndo,
+    FillStep (..),
+    fillSteps,
+    runFillStep,
+    fillForFold,
+
+    -- * After a crash
+    takeBack,
+
+    -- * Filling in place, as in haskoin-indexer
+    writeInPlace,
     encodeUndoList,
     decodeUndoList,
   )
@@ -35,18 +114,288 @@ where
 
 import Control.Concurrent (getNumCapabilities)
 import Control.Concurrent.Async (forConcurrently_)
-import Control.Monad (forM_, replicateM, when)
+import Control.Exception (bracket)
+import Control.Monad (forM, forM_, replicateM, unless, when)
+import Data.Bits (shiftL, shiftR, (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
-import Data.ByteString.Builder (byteString, toLazyByteString, word64BE)
+import Data.ByteString.Builder (Builder, byteString, toLazyByteString, word16LE, word32LE, word64BE, word64LE)
+import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy qualified as BL
 import Data.ByteString.Unsafe (unsafeUseAsCStringLen)
-import Data.Bytewise (getBE, getBytes, remaining, runGet)
-import Data.Word (Word64)
+import Data.Bytewise (getBE, getBytes, getLE, isEmpty, remaining, runGet)
+import Data.IntSet qualified as IntSet
+import Data.List (sortOn)
+import Data.Maybe (isNothing)
+import Data.Word (Word16, Word32, Word64)
 import Foreign.Ptr (castPtr)
-import Sediment.Drive (readAhead, withFd, writeAt)
-import System.Posix.IO (OpenMode (ReadOnly, WriteOnly))
+import Sediment.Array (recordsAt)
+import Sediment.Drive (readAhead, syncFile, withFd, writeAt, writeDurably)
+import Sediment.File (File, positionedFile)
+import System.Directory (doesFileExist)
+import System.Posix.Files (fileSize, getFdStatus, setFdSize)
+import System.Posix.IO (OpenFileFlags (creat), OpenMode (ReadOnly, ReadWrite, WriteOnly), closeFd, defaultFileFlags, openFd)
 import System.Posix.Unistd (fileSynchronise)
+
+-- | The size of a slot record and of the stamp at its start. Made by
+-- 'slotShape', which checks them.
+data SlotShape = SlotShape
+  { -- | the size of a record, in bytes, its stamp included
+    recordSize :: !Int,
+    -- | the size of the stamp at the start of a record: 1 to 8 bytes
+    stampSize :: !Int
+  }
+  deriving (Eq, Show)
+
+-- | The shape of a slot from the size of its record and of its stamp, or
+-- why they cannot be: a stamp of 1 to 8 bytes, in a record at least as
+-- large.
+slotShape :: Int -> Int -> Either String SlotShape
+slotShape size stamp
+  | stamp < 1 || stamp > 8 = Left ("a stamp of " <> show stamp <> " bytes: it has 1 to 8")
+  | size < stamp = Left ("a record of " <> show size <> " bytes, smaller than its stamp of " <> show stamp)
+  | otherwise = Right (SlotShape size stamp)
+
+-- | The stamp of an empty slot: all its bytes @ff@, the largest stamp.
+-- No fill has it.
+emptyStamp :: SlotShape -> Word64
+emptyStamp shape
+  | shape.stampSize >= 8 = maxBound
+  | otherwise = (1 `shiftL` (8 * shape.stampSize)) - 1
+
+-- | The record of an empty slot: all its bytes @ff@.
+emptyRecord :: SlotShape -> ByteString
+emptyRecord shape = BS.replicate shape.recordSize 0xff
+
+-- | The stamp at the start of a record: its first @stampSize@ bytes,
+-- least significant first.
+stampOf :: SlotShape -> ByteString -> Word64
+stampOf shape record = BS.foldr' (\byte stamp -> stamp `shiftL` 8 .|. fromIntegral byte) 0 (BS.take shape.stampSize record)
+
+-- | The bytes of a stamp, for the start of a record, or why it cannot be
+-- one: the empty stamp and larger numbers are not.
+encodeStamp :: SlotShape -> Word64 -> Either String ByteString
+encodeStamp shape stamp
+  | stamp >= emptyStamp shape = Left ("the stamp " <> show stamp <> " does not fit below the empty stamp of " <> show shape.stampSize <> " bytes")
+  | otherwise = Right (BS.pack [fromIntegral (stamp `shiftR` (8 * i)) | i <- [0 .. shape.stampSize - 1]])
+
+-- | A record as a view of a bound sees it: 'Nothing' when it is empty for
+-- that view, which is when its stamp is the empty stamp or is at or above
+-- the bound; the record otherwise.
+visibleSlot :: SlotShape -> Word64 -> ByteString -> Maybe ByteString
+visibleSlot shape bound record
+  | stamp == emptyStamp shape || stamp >= bound = Nothing
+  | otherwise = Just record
+  where
+    stamp = stampOf shape record
+
+-- | A count of slots from the slot of a number, as a view of a bound sees
+-- them ('visibleSlot'), by one read of the file: through @pread@ from
+-- the page cache first, for a file opened with 'Sediment.File.openPart'
+-- or 'positionedFile'. Fewer at the end of the file: one for each whole
+-- record that the file holds. The caller reads no slot past the count of
+-- its view: such a slot reads as empty, or as a fill of a fold that has
+-- not committed, which its stamp hides.
+readSlots :: (Monad m) => File m -> SlotShape -> Word64 -> Word64 -> Int -> m [Maybe ByteString]
+readSlots file shape bound first count = do
+  bytes <- recordsAt file shape.recordSize (fromIntegral first) count
+  pure (map (visibleSlot shape bound) (records bytes))
+  where
+    records bytes
+      | BS.length bytes < shape.recordSize = []
+      | otherwise = let (record, rest) = BS.splitAt shape.recordSize bytes in record : records rest
+
+-- | Adds empty slots to a file of slots, all @ff@, from the slot of a
+-- number: the count of the manifest, so that they are past the slots
+-- that any view reads. Makes the file if there is none, writes over what
+-- a fold that did not commit left there, and has the system write the
+-- file to the drive. Refuses a file that holds fewer records than the
+-- count: the write would leave a hole of zeros, which reads as slots
+-- filled with the stamp 0.
+growSlots :: FilePath -> SlotShape -> Word64 -> Word64 -> IO (Either String ())
+growSlots path shape count added =
+  bracket (openFd path WriteOnly defaultFileFlags {creat = Just 0o644}) closeFd $ \descriptor -> do
+    bytes <- fromIntegral . fileSize <$> getFdStatus descriptor
+    if bytes < fromIntegral count * shape.recordSize
+      then pure (Left (path <> ": " <> show bytes <> " bytes, fewer than its " <> show count <> " slots of " <> show shape.recordSize <> " bytes"))
+      else do
+        let go at left = when (left > 0) $ do
+              let now = min left piece
+                  empty = BS.replicate (now * shape.recordSize) 0xff
+              unsafeUseAsCStringLen empty $ \(pointer, size) -> writeAt path descriptor (at * shape.recordSize) (castPtr pointer) size
+              go (at + now) (left - now)
+        go (fromIntegral count) (fromIntegral added)
+        fileSynchronise descriptor
+        pure (Right ())
+  where
+    -- 64 kB of records or so in each write
+    piece = max 1 (65536 `div` shape.recordSize)
+
+-- | The fills of a fold in one file of slots.
+data TableFills = TableFills
+  { -- | the name of the table, as the undo list names it
+    name :: !ByteString,
+    -- | the file of its slots
+    path :: !FilePath,
+    shape :: !SlotShape,
+    -- | the bound of the manifest before the fold: the stamp of each
+    -- fill is at or above it
+    bound :: !Word64,
+    -- | each slot that the fold fills, by number, with its record
+    fills :: ![(Word64, ByteString)]
+  }
+  deriving (Eq, Show)
+
+-- | What a fold notes before it fills slots in place, so that a crash
+-- before its manifest can be taken back ('takeBack').
+data UndoList = UndoList
+  { -- | the generation that the fold commits
+    generation :: !Word64,
+    -- | for each table that the fold fills, its name and the numbers of
+    -- the slots, in order
+    filled :: ![(ByteString, [Word64])]
+  }
+  deriving (Eq, Show)
+
+-- | The first line of an undo list: its format and version.
+undoLine :: ByteString
+undoLine = "sediment-undo 1\n"
+
+-- | The bytes of an undo list: its first line; the generation in 8
+-- bytes; the count of tables in 4; then for each table, the size of its
+-- name in 2 bytes, its name, the count of its slots in 8 and each slot
+-- in 8. Every number is least significant first.
+encodeUndo :: UndoList -> ByteString
+encodeUndo undo =
+  BL.toStrict . toLazyByteString $
+    byteString undoLine
+      <> word64LE undo.generation
+      <> word32LE (fromIntegral (length undo.filled))
+      <> foldMap table undo.filled
+  where
+    table :: (ByteString, [Word64]) -> Builder
+    table (name, slots) =
+      word16LE (fromIntegral (BS.length name))
+        <> byteString name
+        <> word64LE (fromIntegral (length slots))
+        <> foldMap word64LE slots
+
+-- | An undo list from its bytes, or why they are not one: another first
+-- line, bytes cut short, or bytes left over.
+decodeUndo :: ByteString -> Either String UndoList
+decodeUndo bytes
+  | not (undoLine `BS.isPrefixOf` bytes) = Left "the file is not an undo list of sediment, version 1"
+  | otherwise = runGet list (BS.drop (BS.length undoLine) bytes)
+  where
+    list = do
+      generation <- getLE @Word64
+      tables <- getLE @Word32
+      filled <- replicateM (fromIntegral tables) $ do
+        name <- getBytes . fromIntegral =<< getLE @Word16
+        count <- getLE @Word64
+        left <- remaining
+        when (count > fromIntegral left `div` 8) (fail "the undo list names more slots than it holds")
+        slots <- replicateM (fromIntegral count) (getLE @Word64)
+        pure (name, slots)
+      done <- isEmpty
+      unless done (fail "bytes after the last table of the undo list")
+      pure UndoList {generation, filled}
+
+-- | The undo list of a file: 'Nothing' when there is none, an error when
+-- the file is there and is not one. A fold writes it whole or not at all
+-- ('Sediment.Drive.writeDurably'), so a list that does not decode is a
+-- bug or another program's, never a crash.
+readUndo :: FilePath -> IO (Either String (Maybe UndoList))
+readUndo path =
+  doesFileExist path >>= \case
+    False -> pure (Right Nothing)
+    True -> either (Left . ((path <> ": ") <>)) (Right . Just) . decodeUndo <$> BS.readFile path
+
+-- | One step of the fills of a fold, in the order of 'fillSteps'. Each is
+-- an action of 'runFillStep'; the steps are a value, so that a test can
+-- stop the sequence after any of them, as a crash would.
+data FillStep
+  = -- | write the undo list, whole or not at all, to the drive
+    WriteUndo !FilePath !UndoList
+  | -- | write records of a file of slots in place, not yet to the drive
+    Fill !FilePath !SlotShape ![(Word64, ByteString)]
+  | -- | have the system write these files to the drive
+    Sync ![FilePath]
+  deriving (Eq, Show)
+
+-- | The steps of the fills of a fold, given the path of its undo list and
+-- the generation that it commits: the undo list; the fills of each table,
+-- in the order of their slots; the sync of the files. Or why the fills
+-- cannot be: a record of another size, a stamp that is empty or below
+-- the bound of the manifest before the fold, or a slot filled twice.
+-- Without the check of the bound, a crash could leave a fill that a view
+-- takes as committed and that 'takeBack' leaves.
+fillSteps :: FilePath -> Word64 -> [TableFills] -> Either String [FillStep]
+fillSteps undoPath generation tables = do
+  sorted <- forM tables $ \table -> do
+    let fills = sortOn fst table.fills
+        prefix = BC.unpack table.name <> ": "
+    forM_ fills $ \(slot, record) -> do
+      let stamp = stampOf table.shape record
+      when (BS.length record /= table.shape.recordSize) . Left $
+        prefix <> "slot " <> show slot <> " is filled with " <> show (BS.length record) <> " bytes, not " <> show table.shape.recordSize
+      when (stamp == emptyStamp table.shape) . Left $ prefix <> "slot " <> show slot <> " is filled with the empty stamp"
+      when (stamp < table.bound) . Left $
+        prefix <> "slot " <> show slot <> " is filled with the stamp " <> show stamp <> ", below the bound " <> show table.bound
+    case [slot | ((slot, _), (next, _)) <- zip fills (drop 1 fills), slot == next] of
+      slot : _ -> Left (prefix <> "slot " <> show slot <> " is filled twice")
+      [] -> pure (table, fills)
+  pure $
+    WriteUndo undoPath UndoList {generation, filled = [(table.name, map fst fills) | (table, fills) <- sorted]}
+      : [Fill table.path table.shape fills | (table, fills) <- sorted, not (null fills)]
+        <> [Sync [table.path | (table, fills) <- sorted, not (null fills)]]
+
+-- | Does one step of the fills of a fold.
+runFillStep :: FillStep -> IO ()
+runFillStep = \case
+  WriteUndo path undo -> writeDurably path (encodeUndo undo)
+  Fill path shape fills -> writeSlots path shape.recordSize fills
+  Sync paths -> forConcurrently_ paths syncFile
+
+-- | The fills of a fold, step by step ('fillSteps'), or why they cannot
+-- be, before any is written.
+fillForFold :: FilePath -> Word64 -> [TableFills] -> IO (Either String ())
+fillForFold undoPath generation tables = case fillSteps undoPath generation tables of
+  Left why -> pure (Left why)
+  Right steps -> Right <$> mapM_ runFillStep steps
+
+-- | Takes a file of slots back to its manifest after a crash, given its
+-- count and bound and the slots that the undo list names for it (none
+-- when there is no undo list): cuts the file to the count, sets back to
+-- empty each slot named below the count that the bound hides and that is
+-- not all @ff@ yet, and has the system write the file to the drive. Gives
+-- the count of slots set back, or why the file cannot be taken back: it
+-- holds fewer records than its count.
+--
+-- Run it at the start for each file of slots, before any read, and
+-- delete the undo list only after it: a crash in the middle leaves the
+-- undo list, and the next start takes back again what is left. A slot
+-- that a committed fold filled has a stamp below the bound and stays; a
+-- fill that did not commit, whole or torn, has a stamp at or above it
+-- (the head of the module) and is set back.
+takeBack :: FilePath -> SlotShape -> Word64 -> Word64 -> [Word64] -> IO (Either String Int)
+takeBack path shape count bound named =
+  bracket (openFd path ReadWrite defaultFileFlags) closeFd $ \descriptor -> do
+    bytes <- fromIntegral . fileSize <$> getFdStatus descriptor
+    let wanted = fromIntegral count * shape.recordSize
+    if bytes < wanted
+      then pure (Left (path <> ": " <> show bytes <> " bytes, fewer than the " <> show count <> " slots of " <> show shape.recordSize <> " bytes of the manifest"))
+      else do
+        when (bytes > wanted) (setFdSize descriptor (fromIntegral wanted))
+        let file = positionedFile path wanted descriptor
+            slots = IntSet.toAscList (IntSet.fromList [fromIntegral slot | slot <- named, slot < count])
+        readAhead descriptor shape.recordSize [shape.recordSize * slot | slot <- slots]
+        back <- fmap concat . forM slots $ \slot -> do
+          record <- recordsAt file shape.recordSize slot 1
+          pure [fromIntegral slot | record /= emptyRecord shape, isNothing (visibleSlot shape bound record)]
+        writeSlots path shape.recordSize [(slot, emptyRecord shape) | slot <- back]
+        fileSynchronise descriptor
+        pure (Right (length back))
 
 -- | Writes the bytes of each slot in place, several parts of the file at
 -- once, and has the system write the file to the drive. The slots are
@@ -66,6 +415,13 @@ writeInPlace ::
   [(Word64, ByteString)] ->
   IO ()
 writeInPlace path size slots = do
+  writeSlots path size slots
+  withFd path WriteOnly fileSynchronise
+
+-- | 'writeInPlace' without the sync. It refuses a value that is not the
+-- size of a slot.
+writeSlots :: FilePath -> Int -> [(Word64, ByteString)] -> IO ()
+writeSlots path size slots = unless (null slots) $ do
   forM_ slots $ \(slot, bytes) ->
     when (BS.length bytes /= size) . ioError . userError $
       path <> ": slot " <> show slot <> " has " <> show (BS.length bytes) <> " bytes, not " <> show size
@@ -78,22 +434,21 @@ writeInPlace path size slots = do
       forM_ part $ \(slot, bytes) ->
         unsafeUseAsCStringLen bytes $ \(pointer, count) ->
           writeAt path descriptor (size * fromIntegral slot) (castPtr pointer) count
-  withFd path WriteOnly fileSynchronise
   where
     chunks count items = case splitAt count items of
       ([], _) -> []
       (part, rest) -> part : chunks count rest
 
--- | The bytes of an undo list: its first line, which names its format
--- and version and ends with a line feed; then bytes of the caller's,
--- such as the block that the fold ends at; then the number of each slot
--- that the fold fills, as 8 bytes, most significant first.
+-- | The bytes of an undo list of haskoin-indexer: its first line, which
+-- names its format and version and ends with a line feed; then bytes of
+-- the caller's, such as the block that the fold ends at; then the number
+-- of each slot that the fold fills, as 8 bytes, most significant first.
 encodeUndoList :: ByteString -> ByteString -> [Word64] -> ByteString
 encodeUndoList line header slots =
   line <> BL.toStrict (toLazyByteString (byteString header <> foldMap word64BE slots))
 
--- | An undo list from its bytes, with its first line and the size of the
--- caller's bytes: those bytes, and the slots.
+-- | An undo list of 'encodeUndoList' from its bytes, with its first line
+-- and the size of the caller's bytes: those bytes, and the slots.
 decodeUndoList :: ByteString -> Int -> ByteString -> Either String (ByteString, [Word64])
 decodeUndoList line headerSize bytes
   | not (line `BS.isPrefixOf` bytes) = Left "the file is not an undo list of this format"

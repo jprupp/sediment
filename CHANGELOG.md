@@ -21,6 +21,13 @@ and this project adheres to the
   writes (`Sediment.Drive`), the files and tasks of a build (`Sediment.Buckets`,
   `Sediment.Tasks`), a sort kernel in C (`Sediment.Sort`) and numbers of
   varying length (`Sediment.Vlq`).
+- `Sediment.Slots`: slots with a stamp and a bound, for a store whose views
+  read the file while a fold fills it: `readSlots` hides a slot whose stamp is
+  empty or at or above the bound of the view; `growSlots` adds empty slots;
+  `fillSteps` and `fillForFold` write the undo list of a fold (`UndoList`, its
+  generation and the slots of each table), the fills and the sync, in that
+  order; `takeBack` sets back what a fold that did not commit filled, torn
+  fills included, and cuts the file to the count of its manifest.
 - `Sediment.HashIndex`: a hash index from a key to the few payloads whose
   fingerprints match, with a directory of buckets in memory.
 - `Sediment.Seeded`: a random seed and SipHash-2-4 in Haskell, checked against

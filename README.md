@@ -15,7 +15,7 @@ which serves the Bitcoin block chain from it. It knows nothing of Bitcoin.
 | Module | What it holds |
 | --- | --- |
 | `Sediment.Array` | Records of a fixed size, the record at number N at N × size. |
-| `Sediment.Slots` | Slots of a fixed size filled once in place, and the undo list written before the fills, so that a cut write can be undone. |
+| `Sediment.Slots` | Slots of a fixed size filled once in place. Each starts with a stamp, and a view sees only the slots stamped below its bound. The undo list written before the fills lets a start after a crash take back what a fold did not commit. |
 | `Sediment.HashIndex` | A hash index: a key gives the few payloads whose 2-byte fingerprints match in its bucket. The directory of the buckets stays in memory. |
 | `Sediment.Seeded` | SipHash-2-4 under a random seed, in Haskell: keys that others can choose go through it before an index cuts them (`Seeded` in `HashIndex`). |
 | `Sediment.Run` | A sorted run: fixed-size records in blocks of 4 kB, and the first key of each block in memory, so that a key takes one read. |
