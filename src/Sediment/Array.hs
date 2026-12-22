@@ -42,7 +42,8 @@ module Sediment.Array
   )
 where
 
-import Control.Monad (when)
+import Control.Exception (onException)
+import Control.Monad (unless, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Unsafe (unsafeUseAsCStringLen)
@@ -51,8 +52,10 @@ import Data.Word (Word8)
 import Foreign.C.Error (throwErrnoIfMinus1Retry, throwErrnoIfMinus1Retry_)
 import Foreign.C.Types (CInt (..), CSize (..))
 import Foreign.Ptr (Ptr, castPtr, plusPtr)
-import Sediment.Drive (withFd, writeAt)
+import Sediment.Drive (syncFolder, withFd, writeAt)
 import Sediment.File (File (File), positionedFile)
+import System.Directory (doesFileExist)
+import System.FilePath (takeDirectory)
 import System.Posix.Files (fileSize, getFdStatus, setFdSize)
 import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadWrite, WriteOnly), closeFd, defaultFileFlags, openFd)
 import System.Posix.Types (COff (..), CSsize (..), Fd (..))
@@ -87,11 +90,15 @@ data Records = Records
 
 -- | Opens a file of records of a size, made empty if there is none. Its
 -- end is its size in whole records: a record that a crash cut short is
--- past the end, and the next write writes it again.
+-- past the end, and the next write writes it again. A file that it
+-- creates has its folder synced before it returns, so that the name of
+-- the file is on the drive when 'syncRecords' returns.
 openRecords :: FilePath -> Int -> IO Records
 openRecords path size = do
   when (size < 1) . ioError . userError $ path <> ": a record of " <> show size <> " bytes"
+  there <- doesFileExist path
   descriptor <- openFd path ReadWrite defaultFileFlags {creat = Just 0o644}
+  unless there $ syncFolder (takeDirectory path) `onException` closeFd descriptor
   bytes <- fromIntegral . fileSize <$> getFdStatus descriptor
   end <- newIORef (bytes `div` size)
   pure Records {path, descriptor, size, end}
