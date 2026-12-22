@@ -179,6 +179,46 @@ spec = do
       release view
       readTVarIO view.opened.shut `shouldReturn` True
       release view
+    it "refuses a step whose bounds or fills a fold could not take back, and publishes nothing" $ withFolder $ \folder -> do
+      seed <- newSeed
+      _ <- writeFolder folder schema options.keep seed baseContents
+      withOpen folder schema options $ \sediment -> do
+        let model = Model {files = baseContents, steps = []}
+            step10 = stepOf model 10 sampleSeed {grow = 0}
+            -- The bounds before are 5 for sp and 300 for tq
+            sp bounds stamps = step10 {fills = [("sp", [(1, BS.pack [stamp, 0, 0]) | stamp <- stamps])], bounds = [("sp", bound) | bound <- bounds]} :: Step
+            refused step =
+              outcome (push sediment step) `shouldReturn'` \case
+                Left (Malformed _) -> True
+                _ -> False
+            taken step = do
+              pushed sediment step >>= release
+              rolledBack sediment (fromJust baseContents.settledStep) >>= release
+        -- A bound that falls, with fills and without
+        refused (sp [4] [])
+        refused (sp [4] [3])
+        -- A stamp below the bound before, at the step's, above it, empty
+        refused (sp [8] [4])
+        refused (sp [8] [8])
+        refused (sp [8] [5, 9])
+        refused (sp [1000] [255])
+        refused (sp [5] [5])
+        -- No bound for a table filled or grown; two bounds
+        refused (sp [] [5])
+        refused (sp [] []) {grown = [("sp", 1)]}
+        refused (sp [6, 7] [5])
+        withCurrent sediment $ \view -> observe sediment view `shouldReturn` modelReads model
+        -- The edges that it takes
+        taken (sp [8] [5, 7])
+        taken (sp [255] [254])
+        taken (sp [5] [])
+        taken (sp [] [])
+        -- The bound before is the newest step's, not the files'
+        pushed sediment (sp [8] [7]) >>= release
+        let step11 = stepOf model {steps = [sp [8] [7]]} 11 sampleSeed {grow = 0}
+        refused step11 {bounds = [("sp", 7), ("tq", 301)]}
+        refused step11 {fills = [("sp", [(2, BS.pack [7, 0, 0])])]}
+        pushed sediment step11 {fills = [("sp", [(2, BS.pack [8, 0, 0])])]} >>= release
   describe "stamp and bound (test 3)" $
     it "reads a fill in the file at or above the bound as empty, and the layer's value over it" $
       withFolder $ \folder -> do
@@ -352,7 +392,7 @@ sampleSeed =
       blk = [[110, 101, 119]],
       grow = 2,
       fillRaw = [],
-      bound = Just 6,
+      rise = 1,
       entryRaw = [(0, 3), (2, 1)],
       lasts = [(0, Nothing), (1, Just 66)],
       acted = [(1, 2, 113)],
@@ -400,6 +440,12 @@ modelSlots model name stampSize =
     (bound, base) = Map.findWithDefault (0, []) name model.files.slotRecords
     grown = sum [n | step <- model.steps, (other, n) <- step.grown, other == name]
     stampOf record = BS.foldl' (\n b -> n `shiftL` 8 + fromIntegral b) 0 (BS.take stampSize record) :: Word64
+
+-- | The bound of a slots table after the newest step.
+modelBound :: Model -> Name -> Word64
+modelBound model name = case [bound | step <- reverse model.steps, (other, bound) <- step.bounds, other == name] of
+  bound : _ -> bound
+  [] -> fst (Map.findWithDefault (0, []) name model.files.slotRecords)
 
 modelCandidates :: Model -> ByteString -> [ByteString]
 modelCandidates model key =
@@ -489,7 +535,8 @@ data StepSeed = StepSeed
     blk :: [[Word8]],
     grow :: Word64,
     fillRaw :: [(Word64, Word8)],
-    bound :: Maybe Word64,
+    -- | how far the bound of each slots table rises; no fill when it is 0
+    rise :: Word64,
     entryRaw :: [(Int, Word8)],
     lasts :: [(Int, Maybe Word8)],
     acted :: [(Int, Int, Word8)],
@@ -512,10 +559,10 @@ stepOf model height seed =
       appended = [("blk", BS.concat (map BS.pack seed.blk))],
       grown = [("sp", seed.grow), ("tq", seed.grow)],
       fills =
-        [ ("sp", [(raw `mod` slotsOf "sp" 1, BS.pack [value, value, 1]) | slotsOf "sp" 1 > 0, (raw, value) <- seed.fillRaw]),
-          ("tq", [(raw `mod` slotsOf "tq" 2, BS.pack [0, value, value, 2]) | slotsOf "tq" 2 > 0, (raw, value) <- seed.fillRaw])
+        [ ("sp", [(raw `mod` slotsOf "sp" 1, BS.pack (stampOf "sp" 1 value <> [value, 1])) | mayFill "sp" 1, (raw, value) <- seed.fillRaw]),
+          ("tq", [(raw `mod` slotsOf "tq" 2, BS.pack (stampOf "tq" 2 value <> [value, 2])) | mayFill "tq" 2, (raw, value) <- seed.fillRaw])
         ],
-      bounds = [("sp", b) | Just b <- [seed.bound]],
+      bounds = [(name, modelBound model name + seed.rise) | name <- ["sp", "tq"]],
       entries = [("ids", [(idKey (i `mod` length idKeys), BS.pack [fromIntegral (i `mod` length idKeys), p]) | (i, p) <- seed.entryRaw])],
       records =
         [ ("last", [(keyOf i, maybe "" BS.singleton value) | (i, value) <- seed.lasts]),
@@ -525,6 +572,12 @@ stepOf model height seed =
     }
   where
     slotsOf name size = fromIntegral (length (modelSlots model name size)) + seed.grow
+    mayFill name size = slotsOf name size > 0 && seed.rise > 0
+    -- A stamp of so many bytes, from the bound before up to the step's
+    stampOf :: Name -> Int -> Word8 -> [Word8]
+    stampOf name size value = BS.unpack (BS.takeEnd size (BS.pack [fromIntegral (stamp `div` 256), fromIntegral stamp]))
+      where
+        stamp = modelBound model name + fromIntegral value `mod` seed.rise
     keyOf i = runKeys !! (i `mod` length runKeys)
     action :: Int -> Word8 -> ByteString
     action 0 _ = ""
@@ -537,12 +590,12 @@ genStepSeed = do
   blk <- short (vectorOf 3 arbitrary)
   grow <- choose (0, 2)
   fillRaw <- short ((,) <$> arbitrary <*> choose (0, 254))
-  bound <- oneof [pure Nothing, Just <$> choose (0, 100)]
+  rise <- choose (0, 3)
   entryRaw <- short ((,) <$> choose (0, 100) <*> arbitrary)
   lasts <- short ((,) <$> choose (0, 100) <*> frequency [(1, pure Nothing), (3, Just <$> arbitrary)])
   acted <- short ((,,) <$> choose (0, 100) <*> choose (0, 2) <*> arbitrary)
   tagRaw <- short ((,) <$> choose (0, 100) <*> arbitrary)
-  pure StepSeed {branch, blk, grow, fillRaw, bound, entryRaw, lasts, acted, tagRaw}
+  pure StepSeed {branch, blk, grow, fillRaw, rise, entryRaw, lasts, acted, tagRaw}
   where
     short gen = choose (0, 3) >>= \n -> vectorOf n gen
 

@@ -308,10 +308,11 @@ foldFiles drive sediment view taken = do
       generation = old.generation + 1
       pathOf name = folder </> fileNameText name
       fillsOf name = Map.findWithDefault [] name taken.fills
+      boundOf entry = Map.findWithDefault entry.bound entry.name taken.to.bounds
   attempt $ do
     tables <- forM old.slots $ \entry -> do
       shape <- orFail (slotShape entry.recordSize entry.stampSize)
-      pure TableFills {name = entry.name, path = pathOf entry.file, shape, bound = entry.bound, fills = fillsOf entry.name}
+      pure TableFills {name = entry.name, path = pathOf entry.file, shape, bound = entry.bound, boundAfter = boundOf entry, fills = fillsOf entry.name}
     steps <- orFail (fillSteps (folder </> undoName) generation tables)
     -- (1) the undo list
     forM_ [undo | WriteUndo _ undo <- steps] $ \undo -> durably drive folder (folder </> undoName) (encodeUndo undo) (pure ())
@@ -326,7 +327,7 @@ foldFiles drive sediment view taken = do
       pure ArrayEntry {name = entry.name, file = entry.file, recordSize = entry.recordSize, count}
     slots <- forM (zip old.slots tables) $ \(entry, table) -> do
       let count = Map.findWithDefault entry.count entry.name taken.to.slotCounts
-          bound = Map.findWithDefault entry.bound entry.name taken.to.bounds
+          bound = boundOf entry
       when (count < entry.count) . orFail . Left $ "the slots " <> BC.unpack entry.name <> " would shrink"
       when (count > entry.count) $
         act drive (WritesSynced [table.path]) (growSlots table.path table.shape entry.count (count - entry.count)) >>= orFail

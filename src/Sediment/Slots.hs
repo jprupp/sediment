@@ -30,8 +30,8 @@
 -- @ff@ ('emptyRecord'). The manifest holds a /bound/ for each file of
 -- slots, and a view takes a slot as filled only if its stamp is below the
 -- bound of that view ('visibleSlot', 'readSlots'). A fold fills slots
--- only with stamps at or above the bound of the manifest before it
--- ('fillSteps' checks it), and commits a bound above them. So a fill
+-- only with stamps at or above the bound of the manifest before it, and
+-- commits a bound above them ('fillSteps' checks both). So a fill
 -- that a fold has written but not committed reads as empty to every view
 -- of the manifest before it, and the recent layer gives the true value.
 --
@@ -58,11 +58,12 @@
 --
 -- A crash in the middle of the write of a record can leave any mix of its
 -- old and its new bytes. The old bytes of a filled slot are all @ff@, the
--- largest byte. Say the new stamp is @s@, of bytes @s_0 … s_(k-1)@, and
--- the torn stamp is @t@, of bytes @t_i@ each either @ff@ or @s_i@. Then
+-- largest byte. Say the new stamp is @s@, of @k@ bytes @s_0 … s_(k-1)@,
+-- the most significant first, and the torn stamp is @t@, of bytes @t_i@
+-- each either @ff@ or @s_i@. Then
 -- @t_i >= s_i@ for each @i@, so
 --
--- > t = Σ t_i · 256^i  >=  Σ s_i · 256^i = s  >=  bound
+-- > t = Σ t_i · 256^(k-1-i)  >=  Σ s_i · 256^(k-1-i) = s  >=  bound
 --
 -- where the last step holds because the fold fills only stamps at or
 -- above the bound of the manifest before it. So a torn fill is never
@@ -241,6 +242,9 @@ data TableFills = TableFills
     -- | the bound of the manifest before the fold: the stamp of each
     -- fill is at or above it
     bound :: !Word64,
+    -- | the bound that the fold commits: the stamp of each fill is below
+    -- it
+    boundAfter :: !Word64,
     -- | each slot that the fold fills, by number, with its record
     fills :: ![(Word64, ByteString)]
   }
@@ -249,7 +253,9 @@ data TableFills = TableFills
 -- | What a fold notes before it fills slots in place, so that a crash
 -- before its manifest can be taken back ('takeBack').
 data UndoList = UndoList
-  { -- | the generation that the fold commits
+  { -- | the generation that the fold commits, for a person who looks at
+    -- a folder after a crash. 'takeBack' does not ask it: the stamp of
+    -- each fill tells whether its fold committed.
     generation :: !Word64,
     -- | for each table that the fold fills, its name and the numbers of
     -- the slots, in order
@@ -326,15 +332,18 @@ data FillStep
 -- | The steps of the fills of a fold, given the path of its undo list and
 -- the generation that it commits: the undo list; the fills of each table,
 -- in the order of their slots; the sync of the files. Or why the fills
--- cannot be: a record of another size, a stamp that is empty or below
--- the bound of the manifest before the fold, or a slot filled twice.
--- Without the check of the bound, a crash could leave a fill that a view
--- takes as committed and that 'takeBack' leaves.
+-- cannot be: a bound that falls, a record of another size, a stamp that
+-- is empty, below the bound of the manifest before the fold or not below
+-- the bound that the fold commits, or a slot filled twice. With a stamp
+-- below the first, a crash could leave a fill that a view takes as
+-- committed and that 'takeBack' leaves. With one not below the second,
+-- the fold would commit a fill that no view sees.
 fillSteps :: FilePath -> Word64 -> [TableFills] -> Either String [FillStep]
 fillSteps undoPath generation tables = do
   sorted <- forM tables $ \table -> do
     let fills = sortOn fst table.fills
         prefix = BC.unpack table.name <> ": "
+    when (table.boundAfter < table.bound) . Left $ prefix <> "the bound falls from " <> show table.bound <> " to " <> show table.boundAfter
     forM_ fills $ \(slot, record) -> do
       let stamp = stampOf table.shape record
       when (BS.length record /= table.shape.recordSize) . Left $
@@ -342,6 +351,8 @@ fillSteps undoPath generation tables = do
       when (stamp == emptyStamp table.shape) . Left $ prefix <> "slot " <> show slot <> " is filled with the empty stamp"
       when (stamp < table.bound) . Left $
         prefix <> "slot " <> show slot <> " is filled with the stamp " <> show stamp <> ", below the bound " <> show table.bound
+      when (stamp >= table.boundAfter) . Left $
+        prefix <> "slot " <> show slot <> " is filled with the stamp " <> show stamp <> ", not below the bound " <> show table.boundAfter <> " that the fold commits"
     case [slot | ((slot, _), (next, _)) <- zip fills (drop 1 fills), slot == next] of
       slot : _ -> Left (prefix <> "slot " <> show slot <> " is filled twice")
       [] -> pure (table, fills)

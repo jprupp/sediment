@@ -26,7 +26,8 @@ and this project adheres to the
   empty or at or above the bound of the view; `growSlots` adds empty slots;
   `fillSteps` and `fillForFold` write the undo list of a fold (`UndoList`, its
   generation and the slots of each table), the fills and the sync, in that
-  order; `takeBack` sets back what a fold that did not commit filled, torn
+  order, and refuse a stamp below the bound before the fold or not below the
+  one it commits; `takeBack` sets back what a fold that did not commit filled, torn
   fills included, and cuts the file to the count of its manifest.
 - `Sediment.HashIndex`: a hash index from a key to the few payloads whose
   fingerprints match, with a directory of buckets in memory.
@@ -52,7 +53,10 @@ and this project adheres to the
   of another version, keep or schema, and takes the folder back to its manifest
   (the undo list, the counts, the files that no manifest names); `push` and
   `rollback` publish a new view in one swap; `current` and `release` count the
-  views of a manifest's files, which close with the last one; reads over the
+  views of a manifest's files, which close with the last one; `push` refuses a
+  step that grows or fills a slots table and gives it no bound, a bound that
+  falls, and a fill whose stamp is not from the bound before up to the step's;
+  reads over the
   files and the layer through tables checked once by name. `Sediment.RunRecord`
   writes and reads the records of a sorted run.
 - `Sediment.Settle`: `maintain` folds the oldest steps of the layer to the

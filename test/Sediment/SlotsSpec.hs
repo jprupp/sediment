@@ -175,7 +175,7 @@ readSpec = describe "growing, filling and reading" $ do
       BS.readFile path `shouldReturn` BS.replicate 40 0xff
       readView path spenders 10 5 `shouldReturn` replicate 5 Nothing
       let fills = [(3, filledRecord spenders 3 11), (1, filledRecord spenders 1 10)]
-      fillForFold (folder </> "undo") 1 [TableFills "spenders" path spenders 10 fills] `shouldReturn` Right ()
+      fillForFold (folder </> "undo") 1 [TableFills "spenders" path spenders 10 12 fills] `shouldReturn` Right ()
       readView path spenders 10 5 `shouldReturn` replicate 5 Nothing
       readView path spenders 11 5 `shouldReturn` [Nothing, Just (filledRecord spenders 1 10), Nothing, Nothing, Nothing]
       readView path spenders 12 5 `shouldReturn` [Nothing, Just (filledRecord spenders 1 10), Nothing, Just (filledRecord spenders 3 11), Nothing]
@@ -193,12 +193,15 @@ readSpec = describe "growing, filling and reading" $ do
       BS.writeFile path (emptyRecord spenders)
       growSlots path spenders 2 1 >>= (`shouldSatisfy` isLeft)
       BS.readFile path `shouldReturn` emptyRecord spenders
-  it "refuses fills of another size, the empty stamp, a stamp below the bound, or a slot twice" $ do
-    let steps fills = fillSteps "undo" 1 [TableFills "spenders" "spenders.slt" spenders 10 fills]
+  it "refuses fills of another size, the empty stamp, a stamp out of the two bounds, a bound that falls, or a slot twice" $ do
+    let steps fills = fillSteps "undo" 1 [TableFills "spenders" "spenders.slt" spenders 10 12 fills]
     fmap length (steps [(1, filledRecord spenders 1 10)]) `shouldBe` Right 3
     steps [(1, "short")] `shouldSatisfy` isLeft
     steps [(1, emptyRecord spenders)] `shouldSatisfy` isLeft
     steps [(1, filledRecord spenders 1 9)] `shouldSatisfy` isLeft
+    fmap length (steps [(1, filledRecord spenders 1 11)]) `shouldBe` Right 3
+    steps [(1, filledRecord spenders 1 12)] `shouldSatisfy` isLeft
+    fillSteps "undo" 1 [TableFills "spenders" "spenders.slt" spenders 10 9 []] `shouldSatisfy` isLeft
     steps [(1, filledRecord spenders 1 10), (1, filledRecord spenders 1 11)] `shouldSatisfy` isLeft
 
 undoSpec :: Spec
@@ -291,13 +294,13 @@ readCommitted t = [visibleSlot t.table.shape t.table.bound record | record <- ch
 exampleTables :: FilePath -> [Table]
 exampleTables folder =
   [ Table
-      { table = TableFills "spenders" (folder </> "spenders.slt") spenders 100 [(1, filled spenders 1 100), (4, filled spenders 4 101), (7, filled spenders 7 105), (9, filled spenders 9 106)],
+      { table = TableFills "spenders" (folder </> "spenders.slt") spenders 100 107 [(1, filled spenders 1 100), (4, filled spenders 4 101), (7, filled spenders 7 105), (9, filled spenders 9 106)],
         count = 6,
         grown = 4,
         committed = BS.concat [filled spenders 0 50, empty spenders, filled spenders 2 99, empty spenders, empty spenders, empty spenders]
       },
     Table
-      { table = TableFills "smalls" (folder </> "smalls.slt") smalls 7 [(0, filled smalls 0 8)],
+      { table = TableFills "smalls" (folder </> "smalls.slt") smalls 7 9 [(0, filled smalls 0 8)],
         count = 3,
         grown = 2,
         committed = BS.concat [empty smalls, filled smalls 1 6, empty smalls]
@@ -378,7 +381,7 @@ genTable = do
 randomTable :: FilePath -> (Int, Int, ByteString, [(Word64, ByteString)]) -> Table
 randomTable path (count, grown, committed, fills) =
   Table
-    { table = TableFills "spenders" path spenders 100 fills,
+    { table = TableFills "spenders" path spenders 100 maxBound fills,
       count = fromIntegral count,
       grown = fromIntegral grown,
       committed
