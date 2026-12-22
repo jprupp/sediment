@@ -30,7 +30,8 @@ and this project adheres to the
   fills included, and cuts the file to the count of its manifest.
 - `Sediment.HashIndex`: a hash index from a key to the few payloads whose
   fingerprints match, with a directory of buckets in memory.
-- `Sediment.Seeded`: a random seed and SipHash-2-4 in Haskell, checked against
+- `Sediment.Seeded`: a random seed and SipHash-2-4 in Haskell (`keyed`: 8 bytes;
+  `keyed128`: the 128-bit variant, 16 bytes), checked against
   the published outputs. `HashLayout` has a new field, `cut`: `AsIs` for keys
   that are hashes already, or `Seeded seed` to hash each key first, for keys
   that others can choose. A seeded index takes keys of any length.

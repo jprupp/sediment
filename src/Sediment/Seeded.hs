@@ -12,7 +12,9 @@
 -- of a transaction that they made, lets them fill one bucket. A seeded
 -- index first passes each key through 'keyed': SipHash-2-4 with a seed
 -- that the store made at random and keeps in its manifest. Without the
--- seed nobody can tell which keys share a bucket.
+-- seed nobody can tell which keys share a bucket. 'keyed128' is the
+-- variant of SipHash-2-4 with 128 bits of output, for keys that need
+-- more than 64.
 --
 -- The hash is written in Haskell, after the reference of the paper
 -- (Aumasson and Bernstein, 2012), and checked against its published
@@ -26,8 +28,9 @@ module Sediment.Seeded
     seedHex,
     seedFromHex,
 
-    -- * The hash
+    -- * The hashes
     keyed,
+    keyed128,
   )
 where
 
@@ -101,27 +104,62 @@ sipRound (State v0 v1 v2 v3) =
       b4 = b2 `rotateL` 32
    in State b0 b3 b4 b1
 
+-- | The state after SipHash has taken in a message, last word included,
+-- with @tweak@ xor-ed into @v1@ at the start: 0 for 64 bits of output,
+-- 0xee for 128.
+absorb :: Word64 -> Seed -> ByteString -> State
+absorb tweak (Seed seed) message = compress absorbed (wordAt message (8 * whole) (BS.length message - 8 * whole) .|. (fromIntegral (BS.length message) `shiftL` 56))
+  where
+    k0 = wordAt seed 0 8
+    k1 = wordAt seed 8 8
+    start = State (k0 `xor` 0x736f6d6570736575) (k1 `xor` 0x646f72616e646f6d `xor` tweak) (k0 `xor` 0x6c7967656e657261) (k1 `xor` 0x7465646279746573)
+    whole = BS.length message `div` 8
+    -- the 8-byte words, then the last word: the rest and the length
+    absorbed = foldl step start [0 .. whole - 1]
+    step state i = compress state (wordAt message (8 * i) 8)
+    compress (State v0 v1 v2 v3) word =
+      let State w0 w1 w2 w3 = sipRound (sipRound (State v0 v1 v2 (v3 `xor` word)))
+       in State (w0 `xor` word) w1 w2 w3
+{-# INLINE absorb #-}
+
+-- | Four rounds, and the xor of the four words of the state.
+finish :: State -> Word64
+finish state = f0 `xor` f1 `xor` f2 `xor` f3
+  where
+    State f0 f1 f2 f3 = sipRound (sipRound (sipRound (sipRound state)))
+{-# INLINE finish #-}
+
 -- | The 8 bytes of a key under a seed: SipHash-2-4, most significant
 -- byte of the result first, as every number of sediment is written. (The
 -- reference prints the result least significant byte first: reverse its
 -- bytes to compare.) A key of any length is hashed.
 keyed :: Seed -> ByteString -> ByteString
-keyed (Seed seed) message = BS.pack [fromIntegral (result `shiftR` (56 - 8 * i)) | i <- [0 .. 7]]
+keyed seed message = word64Bytes (finish (xorV2 (absorb 0 seed message) 0xff))
+
+-- | The 16 bytes of a key under a seed: SipHash-2-4 with 128 bits of
+-- output, as the reference has it. The first 8 bytes are the first word
+-- of the result and the last 8 the second, each most significant byte
+-- first, as 'keyed' gives its word. (The reference prints each word
+-- least significant byte first: reverse each half to compare.) A key of
+-- any length is hashed.
+keyed128 :: Seed -> ByteString -> ByteString
+keyed128 seed message = word64Bytes first <> word64Bytes (finish (xorV1 afterFirst 0xdd))
   where
-    k0 = wordAt seed 0 8
-    k1 = wordAt seed 8 8
-    start = State (k0 `xor` 0x736f6d6570736575) (k1 `xor` 0x646f72616e646f6d) (k0 `xor` 0x6c7967656e657261) (k1 `xor` 0x7465646279746573)
-    whole = BS.length message `div` 8
-    -- the 8-byte words, then the last word: the rest and the length
-    absorbed = foldl step start [0 .. whole - 1]
-    step state i = compress state (wordAt message (8 * i) 8)
-    final = compress absorbed (wordAt message (8 * whole) (BS.length message - 8 * whole) .|. (fromIntegral (BS.length message) `shiftL` 56))
-    State f0 f1 f2 f3 = sipRound (sipRound (sipRound (sipRound (xorV2 final 0xff))))
-    result = f0 `xor` f1 `xor` f2 `xor` f3
-    compress (State v0 v1 v2 v3) word =
-      let State w0 w1 w2 w3 = sipRound (sipRound (State v0 v1 v2 (v3 `xor` word)))
-       in State (w0 `xor` word) w1 w2 w3
-    xorV2 (State v0 v1 v2 v3) x = State v0 v1 (v2 `xor` x) v3
+    State a0 a1 a2 a3 = absorb 0xee seed message
+    afterFirst = sipRound (sipRound (sipRound (sipRound (State a0 a1 (a2 `xor` 0xee) a3))))
+    first = let State f0 f1 f2 f3 = afterFirst in f0 `xor` f1 `xor` f2 `xor` f3
+
+xorV2 :: State -> Word64 -> State
+xorV2 (State v0 v1 v2 v3) x = State v0 v1 (v2 `xor` x) v3
+{-# INLINE xorV2 #-}
+
+xorV1 :: State -> Word64 -> State
+xorV1 (State v0 v1 v2 v3) x = State v0 (v1 `xor` x) v2 v3
+{-# INLINE xorV1 #-}
+
+-- | The 8 bytes of a number, most significant first.
+word64Bytes :: Word64 -> ByteString
+word64Bytes n = BS.pack [fromIntegral (n `shiftR` (56 - 8 * i)) | i <- [0 .. 7]]
 
 -- | The number of the so many bytes at a place, least significant first.
 wordAt :: ByteString -> Int -> Int -> Word64
