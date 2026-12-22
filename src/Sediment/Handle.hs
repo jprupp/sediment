@@ -175,7 +175,7 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (maybeToList)
 import Data.Word (Word64)
 import Sediment.Array (recordsAt)
-import Sediment.Drive (removeDurably, syncFile, syncTogether, writeDurably)
+import Sediment.Drive (removeDurably, syncFile, syncFolder, syncTogether, writeDurably)
 import Sediment.File (Expected (..), File (..), openPart)
 import Sediment.Fold (removeUnnamed)
 import Sediment.HashIndex (HashIndex (..), HashLayout (..), KeyCut (..), buildIndex, directoryBytes, indexSize, loadDirectory)
@@ -1063,7 +1063,10 @@ createEmpty folder schema options = do
 -- | Takes a folder back to its manifest (the head of the module): the
 -- fills of the undo list that the bounds hide and the slots past the
 -- counts, the records of the arrays past their counts, the files that
--- the manifest does not name, then the undo list.
+-- the manifest does not name, then the undo list. The folder is synced
+-- first: a process may have died between the rename that made this
+-- manifest and its sync, and a loss of power could then bring back the
+-- manifest before, whose files must not be gone.
 recover :: FilePath -> Manifest -> IO (Either String ())
 recover folder manifest =
   try @IOException steps >>= \case
@@ -1071,7 +1074,8 @@ recover folder manifest =
     Right result -> pure result
   where
     pathOf name = folder </> fileNameText name
-    steps =
+    steps = do
+      syncFolder folder
       readUndo (folder </> undoName) >>= \case
         Left why -> pure (Left why)
         Right undo -> do

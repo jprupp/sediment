@@ -67,6 +67,8 @@ and this project adheres to the
   new slots, fills, new recent tiers, each synced, then the manifest's rename),
   else joins the recent tier of one table that passes `joinAbove` into its
   base, dropping the keys that are gone. Pushes and rollbacks go on during it;
-  a rollback below a running fold is `TooDeep`; `close` waits for it. A read
+  a rollback below a running fold is `TooDeep`; `close` waits for it. A handle
+  whose manifest is not the one on the drive refuses upkeep until it is opened
+  again. A read
   combines a run key's values from an empty value, so a key that is not there
   is one that is gone.

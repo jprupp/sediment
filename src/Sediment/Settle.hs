@@ -57,6 +57,13 @@
 -- published whatever happens; a failure of the deletes is left to the
 -- next call or to the next 'Sediment.Handle.open'.
 --
+-- A call that is due first reads the generation of the manifest on the
+-- drive. If it is not the handle's, a commit went through that the handle
+-- does not know of: the files are ahead of it, and to take them back to
+-- the handle's manifest would cut records that the drive's manifest
+-- names. The handle then refuses upkeep until it is opened again. Pushes
+-- and reads go on.
+--
 -- == The tiers
 --
 -- A run's recent tier holds one record for each key: its value is the
@@ -85,7 +92,7 @@ module Sediment.Settle
 where
 
 import Control.Concurrent.MVar (withMVar)
-import Control.Exception (Exception, IOException, SomeException, finally, fromException, mask, mask_, throwIO, try)
+import Control.Exception (Exception, IOException, SomeException, finally, fromException, mask, mask_, throwIO, try, uninterruptibleMask_)
 import Control.Monad (forM, forM_, unless, when)
 import Data.Bits (shiftL, shiftR, (.|.))
 import Data.ByteString (ByteString)
@@ -198,10 +205,12 @@ maintainWith drive sediment = withMVar sediment.upkeep $ \() -> mask $ \restore 
             (Right _, Left e) -> throwIO e
   where
     -- Before the commit: the new files close, and rollbacks are free
-    abandon pending = do
-      readIORef pending >>= mapM_ closeOpened
-      withWriter sediment $ \writer -> pure (writer {folding = Nothing}, ())
-    swap job new = withWriter sediment $ \writer -> do
+    -- again. Neither this nor the swap is stopped by a kill while it waits
+    -- for the writer, who is brief
+    abandon pending = uninterruptibleMask_ $ do
+      (readIORef pending >>= mapM_ closeOpened)
+        `finally` withWriter sediment (\writer -> pure (writer {folding = Nothing}, ()))
+    swap job new = uninterruptibleMask_ . withWriter sediment $ \writer -> do
       now <- publishedNow sediment
       case job of
         FoldJob n taken -> case takeOldest n now.layer of
@@ -223,7 +232,7 @@ maintainWith drive sediment = withMVar sediment.upkeep $ \() -> mask $ \restore 
 -- retained; for a fold, its newest step goes in @folding@.
 plan :: Sediment -> Writer -> IO (Writer, Either FoldFailure (Maybe (View, Job)))
 plan sediment writer = case writer.stuck of
-  Just why -> pure (writer, Left (FoldFailure ("the files are ahead of the handle; open the folder again: " <> why)))
+  Just why -> pure (writer, Left (ahead why))
   Nothing -> do
     now <- publishedNow sediment
     let options = sediment.options
@@ -231,14 +240,27 @@ plan sediment writer = case writer.stuck of
     if steps >= options.keep + options.foldEvery
       then case takeOldest (steps - options.keep) now.layer of
         Nothing -> pure (writer, Left (FoldFailure "the layer gave no steps to fold"))
-        Just (taken, _) -> do
+        Just (taken, _) -> whenLevel now $ do
           view <- current sediment
           pure (writer {folding = taken.to.step}, Right (Just (view, FoldJob (steps - options.keep) taken)))
       else case joinDue options.joinAbove now.opened.manifest of
         Nothing -> pure (writer, Right Nothing)
-        Just job -> do
+        Just job -> whenLevel now $ do
           view <- current sediment
           pure (writer, Right (Just (view, job)))
+  where
+    ahead why = FoldFailure ("the files are ahead of the handle; open the folder again: " <> why)
+    -- Only when the manifest on the drive is the handle's
+    whenLevel now action =
+      try @IOException (BS.readFile (sediment.folder </> manifestName)) >>= \case
+        Left e -> pure (writer, Left (FoldFailure (show e)))
+        Right bytes -> case decodeManifest bytes of
+          Left why -> pure (writer, Left (FoldFailure ("the manifest on the drive: " <> show why)))
+          Right manifest
+            | manifest.generation == now.opened.manifest.generation -> action
+            | otherwise -> do
+                let why = "the manifest on the drive is of generation " <> show manifest.generation <> ", the handle's of " <> show now.opened.manifest.generation
+                pure (writer {stuck = Just why}, Left (ahead why))
 
 -- | The first table whose recent tier holds more bytes than so many.
 joinDue :: (Integral a) => a -> Manifest -> Maybe Job

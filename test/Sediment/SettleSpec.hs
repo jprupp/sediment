@@ -37,7 +37,7 @@ import Sediment.Schema
 import Sediment.Seeded (seedFromBytes)
 import Sediment.Settle
 import Sediment.Written
-import System.Directory (doesFileExist)
+import System.Directory (doesFileExist, renameFile)
 import System.FilePath ((</>))
 import Test.Hspec
 import Test.Hspec.QuickCheck (modifyMaxSuccess, prop)
@@ -111,6 +111,30 @@ spec = do
         maintain sediment `shouldReturn` Right (Folded 2)
         readsAre sediment (modelOf (first <> others))
       withOpen folder schema options $ \sediment -> readsAre sediment (modelOf (first <> take 2 others))
+    it "refuses upkeep, and leaves the files, after a commit that it did not see" $ withFolder $ \folder -> do
+      let steps = take 9 (fixedSteps 0)
+          -- Stopped when the manifest is renamed and nothing notes it
+          unseen =
+            Drive
+              { perform = \effect action -> case effect of
+                  Renames from to | to == folder </> "manifest" -> renameFile from to >> throwIO Crash
+                  _ -> action,
+                partSize = 64
+              }
+      sediment <- open folder schema options >>= either (fail . show) pure
+      mapM_ (pushed sediment >=> release) (take 7 steps)
+      maintainWith unseen sediment `shouldThrow` (\Crash -> True)
+      forM_ [1 .. 2 :: Int] $ \_ ->
+        maintain sediment >>= \case
+          Left (FoldFailure why) -> why `shouldContain` "the files are ahead of the handle"
+          Right done -> expectationFailure ("upkeep on files ahead of the handle: " <> show done)
+      mapM_ (pushed sediment >=> release) (drop 7 steps)
+      readsAre sediment (modelOf steps)
+      -- The process ends here
+      close sediment
+      withOpen folder schema options $ \reopened -> do
+        settled reopened `shouldReturn` Just (steps !! 1).id
+        readsAre reopened (modelOf (take 2 steps))
     it "makes close wait for a fold" $ withFolder $ \folder -> do
       let steps = take 7 (fixedSteps 0)
       sediment <- open folder schema options >>= either (fail . show) pure
