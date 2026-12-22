@@ -262,7 +262,7 @@ slotRecords =
   ]
   where
     filled :: Word8 -> ByteString -> ByteString
-    filled stamp rest = BS.pack [stamp, 0, 0, 0] <> rest
+    filled stamp rest = BS.pack [0, 0, 0, stamp] <> rest
     empty = BS.replicate 8 0xff
 
 -- | 700 keys of 32 bytes, spread, so that the index has 2 bucket bits.
