@@ -60,8 +60,12 @@ writeRecent ::
   -- first
   ([ByteString] -> [ByteString -> Either String (ByteString, FirstKeys)]) ->
   IO (Either String FirstKeys)
-writeRecent write keySize partBytes before rewrite = go [] (zip sizes (rewrite (map snd cuts)))
+writeRecent write keySize partBytes before rewrite
+  | length parts /= length sizes =
+      pure . Left $ "the fold gave " <> show (length parts) <> " parts for the " <> show (length sizes) <> " of the file before"
+  | otherwise = go [] (zip sizes parts)
   where
+    parts = rewrite (map snd cuts)
     cuts = maybe [] (\(table, _) -> cutsOf table partBytes) before
     ends = map fst cuts <> [maybe 0 (keysEnd . fst) before]
     sizes = zipWith (-) ends (0 : ends)

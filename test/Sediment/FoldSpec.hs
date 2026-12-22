@@ -40,6 +40,11 @@ spec = describe "writeRecent" $ do
     written <- newIORef []
     result <- writeRecent (\bytes -> modifyIORef' written (bytes :)) 1 1 (Just (table, \_ -> pure "")) (merging "bhj")
     result `shouldSatisfy` isLeft
+  it "refuses a fold that gives fewer or more parts than the file before has" $ do
+    table <- either fail (pure . snd) (collect (sortedStream 1 (map record "acegik")))
+    let run rewrite = writeRecent (\_ -> pure ()) 1 1 (Just (table, \n -> pure (BS.replicate n 0))) rewrite
+    run (take 1 . merging "bhj") >>= (`shouldSatisfy` isLeft)
+    run (\bounds -> merging "bhj" bounds <> merging "bhj" bounds) >>= (`shouldSatisfy` isLeft)
 
 -- | A record of 1,000 bytes with a key.
 record :: Char -> ByteString
