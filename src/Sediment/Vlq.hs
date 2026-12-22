@@ -42,7 +42,7 @@
 -- of them. So a number is written at a place of memory ('pokeVlq') and
 -- read at an offset of bytes ('vlqAt'), in loops that make no value of
 -- the heap for it. A builder of "Data.ByteString.Builder" and a parser
--- of "Data.Serialize.Get" made a few values for each number: an address
+-- of @Data.Serialize.Get@ (cereal) made a few values for each number: an address
 -- record of 1,186 bytes allocated 322 kB to be written and 266 kB to be
 -- read, and now 7 kB and 10 kB, most of them the vectors of its values.
 module Sediment.Vlq
