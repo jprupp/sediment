@@ -32,7 +32,7 @@ module Sediment.File
   )
 where
 
-import Control.Exception (IOException, try)
+import Control.Exception (IOException, onException, try)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Internal (createAndTrim)
@@ -106,7 +106,7 @@ openPart (name, expected) =
   try (openFd name ReadOnly defaultFileFlags) >>= \case
     Left problem -> pure (Left (name, show (problem :: IOException)))
     Right fd -> do
-      size <- fromIntegral . fileSize <$> getFdStatus fd
+      size <- fromIntegral . fileSize <$> getFdStatus fd `onException` closeFd fd
       case sizeProblem size of
         Just why -> closeFd fd >> pure (Left (name, why))
         Nothing -> pure (Right (fd, positionedFile name size fd))
