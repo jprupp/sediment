@@ -70,14 +70,16 @@ import Data.Vector qualified as V
 import Data.Vector.Unboxed qualified as VU
 import Data.Word (Word8)
 import Foreign.Ptr (Ptr)
+import Sediment.Drive (syncFolder)
 import System.Directory (createDirectoryIfMissing)
+import System.FilePath (dropTrailingPathSeparator, takeDirectory)
 import System.Posix.Files (fileSize, getFdStatus)
 import System.Posix.IO (OpenFileFlags (..), OpenMode (WriteOnly), closeFd, defaultFileFlags, fdWriteBuf, openFd)
 import System.Posix.Types (Fd)
 import System.Posix.Unistd (fileSynchronise)
 
 -- | The bucket files of one kind, open.
-newtype BucketFiles = BucketFiles (V.Vector (FilePath, Fd))
+data BucketFiles = BucketFiles FilePath (V.Vector (FilePath, Fd))
 
 -- | Creates the folder of the bucket files of one kind, and one empty
 -- file for each of these paths, in the order of the buckets. A file
@@ -85,7 +87,7 @@ newtype BucketFiles = BucketFiles (V.Vector (FilePath, Fd))
 createBuckets :: FilePath -> [FilePath] -> IO BucketFiles
 createBuckets folder paths = do
   createDirectoryIfMissing True folder
-  BucketFiles . V.fromList <$> open [] paths
+  BucketFiles folder . V.fromList <$> open [] paths
   where
     flags = defaultFileFlags {append = True, exclusive = True, creat = Just 0o644}
     -- The files that are open are closed when one cannot be
@@ -98,7 +100,7 @@ createBuckets folder paths = do
 -- a bucket, in one piece. Several threads may call it at once, for the
 -- same bucket too.
 appendTo :: BucketFiles -> Int -> Ptr Word8 -> Int -> IO ()
-appendTo (BucketFiles files) bucket = uncurry writeWhole (files V.! bucket)
+appendTo (BucketFiles _ files) bucket = uncurry writeWhole (files V.! bucket)
 
 -- | Writes this count of bytes to an open file with one call of the
 -- system, at the place where the descriptor is. Throws an 'IOError' when
@@ -113,13 +115,18 @@ writeWhole path descriptor bytes size = do
 -- | The size in bytes of the file of each bucket, as the system has it
 -- now.
 bucketSizes :: BucketFiles -> IO (VU.Vector Int)
-bucketSizes (BucketFiles files) = VU.fromList <$> mapM (fmap (fromIntegral . fileSize) . getFdStatus . snd) (V.toList files)
+bucketSizes (BucketFiles _ files) = VU.fromList <$> mapM (fmap (fromIntegral . fileSize) . getFdStatus . snd) (V.toList files)
 
 -- | Has the system write what the files hold to the drive, and returns
--- when it is there.
+-- when it is there: the files, then their folder and the folder of that
+-- one, as 'createBuckets' may have made them, so that the names of the
+-- files are there too.
 syncBuckets :: BucketFiles -> IO ()
-syncBuckets (BucketFiles files) = V.mapM_ (fileSynchronise . snd) files
+syncBuckets (BucketFiles folder files) = do
+  V.mapM_ (fileSynchronise . snd) files
+  syncFolder folder
+  syncFolder (takeDirectory (dropTrailingPathSeparator folder))
 
 -- | Closes the files.
 closeBuckets :: BucketFiles -> IO ()
-closeBuckets (BucketFiles files) = V.mapM_ (closeFd . snd) files
+closeBuckets (BucketFiles _ files) = V.mapM_ (closeFd . snd) files
