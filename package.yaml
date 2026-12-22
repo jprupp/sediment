@@ -1,0 +1,88 @@
+name: sediment
+version: 0.1.0
+synopsis: A store for data that only grows, in flat files and sorted runs
+description: |
+  The pieces of a store for data that is added and seldom changed, such as
+  the index of a block chain: arrays of fixed-size records, slots filled
+  once in place, a hash index from a key to a few candidates, sorted runs
+  in blocks of 4 kB with a table of their first keys in memory, a recent
+  layer in memory, and a text manifest whose rename is the one commit.
+  Reads go through pread from the page cache first, several at once, and
+  never through files mapped in memory. A sort kernel in C sorts records
+  in place. Please see the README on GitHub at
+  <https://github.com/jprupp/sediment#readme>.
+category: Database
+author: JP Rupp
+maintainer: jprupp@protonmail.ch
+license: MIT
+license-file: LICENSE
+github: jprupp/sediment
+tested-with: GHC == 9.12.5
+extra-source-files:
+  - README.md
+  - CHANGELOG.md
+  # The headers of the kernels in C, which a build from the source archive needs
+  - cbits/*.h
+language: GHC2024
+ghc-options:
+  - -Wall
+  - -Wcompat
+  - -Widentities
+  - -Wincomplete-record-updates
+  - -Wincomplete-uni-patterns
+  - -Wmissing-export-lists
+  - -Wmissing-home-modules
+  - -Wpartial-fields
+  - -Wredundant-constraints
+dependencies:
+  - base >= 4.18 && < 5
+  - bytestring >= 0.11.2 && < 0.13
+library:
+  source-dirs: src
+  dependencies:
+    # Several reads at once, and the workers of a build
+    - async >= 2.2 && < 2.3
+    # The undo list of a fold
+    - bytewise >= 0.1 && < 0.2
+    # The threads that are in an attempt from memory
+    - containers >= 0.6 && < 0.8
+    - directory >= 1.3 && < 1.4
+    - filepath >= 1.4 && < 1.6
+    # The turns of the tasks of a build
+    - stm >= 2.5 && < 2.6
+    # Reads and writes at a place, and the calls of the drive
+    - unix >= 2.7 && < 2.9
+    - vector >= 0.13 && < 0.14
+  # The kernels in C, and the calls of the system that no Haskell library
+  # gives: the room on a drive, reads past the page cache and reads from it
+  # only. -O2 so that the C is always optimised, also when the Haskell is
+  # built without optimisation, as haskell-dev does.
+  c-sources:
+    - cbits/sediment_cached.c
+    - cbits/sediment_read.c
+    - cbits/sediment_room.c
+    - cbits/sediment_sort.c
+  include-dirs: cbits
+  cc-options: -Wall -Wextra -O2
+tests:
+  spec:
+    main: Spec.hs
+    source-dirs: test
+    verbatim:
+      build-tool-depends:
+        hspec-discover:hspec-discover
+    ghc-options:
+      - -threaded
+      - -rtsopts
+      - -with-rtsopts=-N
+    dependencies:
+      - async
+      - directory
+      - filepath
+      - sediment
+      - hspec >= 2.7 && < 2.12
+      - QuickCheck >= 2.13 && < 2.18
+      - stm
+      - text >= 2.0 && < 2.2
+      - unix
+      - vector

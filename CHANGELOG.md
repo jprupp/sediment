@@ -1,0 +1,25 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
+and this project adheres to the
+[Haskell Package Versioning Policy](https://pvp.haskell.org/).
+
+## [Unreleased]
+
+### Added
+
+- The pieces of a store for data that only grows, moved out of haskoin-indexer:
+  arrays of fixed records (`Sediment.Array`), slots filled in place with their
+  undo list (`Sediment.Slots`), sorted runs in blocks of 4 kB with a table of
+  first keys (`Sediment.Run`), records sorted in memory (`Sediment.Packed`),
+  the fold of a recent layer into its base and the join of the two
+  (`Sediment.Fold`, `Sediment.Join`), a text manifest (`Sediment.Manifest`),
+  reads at a place from the page cache first (`Sediment.File`,
+  `Sediment.CacheFirst`), several reads at once (`Sediment.Parallel`), durable
+  writes (`Sediment.Drive`), the files and tasks of a build (`Sediment.Buckets`,
+  `Sediment.Tasks`), a sort kernel in C (`Sediment.Sort`) and numbers of
+  varying length (`Sediment.Vlq`).
+- `Sediment.HashIndex`: a hash index from a key to the few payloads whose
+  fingerprints match, with a directory of buckets in memory.

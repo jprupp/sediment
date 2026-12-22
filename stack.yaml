@@ -1,0 +1,5 @@
+resolver: nightly-2026-12-18
+extra-deps:
+  # TEMPORARY: bytewise, from its branch first-release until it is on Hackage.
+  - git: https://github.com/jprupp/bytewise.git
+    commit: f8c5e6a2c3bc0f2a058a7d766c8dcfc50fa56ff9

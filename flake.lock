@@ -1,0 +1,61 @@
+{
+  "nodes": {
+    "bytewise": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797951680,
+        "narHash": "sha256-MIjuqo5ZMPGuC8YBysfam+y/3OsJ+4CbJvwURL2IFss=",
+        "owner": "jprupp",
+        "repo": "bytewise",
+        "rev": "f8c5e6a2c3bc0f2a058a7d766c8dcfc50fa56ff9",
+        "type": "github"
+      },
+      "original": {
+        "owner": "jprupp",
+        "repo": "bytewise",
+        "rev": "f8c5e6a2c3bc0f2a058a7d766c8dcfc50fa56ff9",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1797808816,
+        "narHash": "sha256-vJFigjmXHH8iHNqF5rExgZeRZktXNgyxaGLo+jFnY28=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "1fbe61b5b2777efca71359c92e61e1a638760997",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-26.11",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "bytewise": "bytewise",
+        "nixpkgs": "nixpkgs",
+        "tools": "tools"
+      }
+    },
+    "tools": {
+      "locked": {
+        "lastModified": 1797895567,
+        "narHash": "sha256-dG0a9Q0e7AeLiHKSkpBfKokJcVjSppd+R3Vj7dpJ9Gg=",
+        "owner": "jprupp",
+        "repo": "tools",
+        "rev": "663145a8ada6aab13d725c4d79346aaedd32e047",
+        "type": "github"
+      },
+      "original": {
+        "owner": "jprupp",
+        "repo": "tools",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

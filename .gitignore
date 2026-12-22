@@ -1,0 +1,9 @@
+dist
+dist-*
+*.o
+*.hi
+*~
+.stack-work/
+.stack-work-docs/
+cabal.project.local
+.ghc.environment.*
