@@ -1,0 +1,562 @@
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE MultiWayIf #-}
+{-# LANGUAGE OverloadedRecordDot #-}
+{-# LANGUAGE NoFieldSelectors #-}
+
+-- |
+-- Module      : Sediment.Build
+-- Copyright   : (c) JP Rupp
+-- License     : MIT
+-- Stability   : experimental
+-- Portability : POSIX
+--
+-- The first build of a sediment folder, from nothing: the bootstrap of
+-- haskoin-store and the first build of haskoin-indexer write every table
+-- in bulk, then 'commit' writes the manifest, and the folder opens with
+-- the handle like any other.
+--
+-- == How a build goes
+--
+-- 1. 'create' takes @writer.lock@ of an empty folder, or of one with no
+--    manifest, and makes the seed of its seeded indexes.
+-- 2. The caller writes each table, from as many threads as it likes:
+--
+--     * an array or a table of slots: the caller writes the file at
+--       'pathOf' itself, such as from a kernel in C, and closes it.
+--       Empty slots are all @ff@ bytes ("Sediment.Slots").
+--     * a sorted run: 'addRun' gives an action that takes its records,
+--       in the order of their keys, and one that ends the run.
+--     * a hash index: 'addIndex' takes files of its records, a key and
+--       a payload each, in any order.
+--
+-- 3. 'commit' checks that every table of the schema was built and that
+--    each file has the size of its count; has the system write every
+--    file and the names of the folder to the drive; and only then
+--    writes the manifest, of generation 0, with the step that the tables
+--    end at and the tags. Its rename, then the sync of the folder, is
+--    the commit. No file that the manifest names is left unsynced.
+--
+-- A build that stops before the manifest leaves a folder with no
+-- manifest. 'create' deletes what it left; the handle would open such a
+-- folder as an empty one. The lock keeps a writer out while a build runs.
+--
+-- The files are named as in "Sediment.Names": @NAME.arr@, @NAME.slt@,
+-- and generation 0 for the others, @NAME.0.idx@ and @NAME.0.dir@,
+-- @NAME.0.run@ and @NAME.0.keys@, all of the base tier.
+--
+-- == A hash index too large for memory
+--
+-- The records of an index go through its cut first ('recordOf', seeded
+-- or not), so the caller cannot know their buckets. 'addIndex' reads the
+-- files of the caller once and spreads the cut records over parts by the
+-- first bits of their bucket, each part a range of buckets small enough
+-- to sort in memory; then sorts each part ('buildPart') and writes it at
+-- the end of the index, in the order of the buckets. An index whose cut
+-- records fit in one part is built in memory with no file between.
+module Sediment.Build
+  ( -- * A build
+    Builder,
+    BuildFailure (..),
+    create,
+    abandon,
+
+    -- * The tables
+    pathOf,
+    addRun,
+    addIndex,
+    addIndexWith,
+    indexPartBytes,
+
+    -- * The commit
+    Finish (..),
+    commit,
+
+    -- * The writes of the commit
+    Syncs (..),
+    driveSyncs,
+    commitWith,
+  )
+where
+
+import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar)
+import Control.Exception (IOException, bracket, finally, onException, try)
+import Control.Monad (foldM, forM, forM_, unless, when)
+import Data.Bits (shiftL, shiftR, (.|.))
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.ByteString.Unsafe (unsafeIndex)
+import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.List (group, sort)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
+import Data.Vector qualified as V
+import Data.Vector.Unboxed qualified as VU
+import Data.Word (Word64)
+import Sediment.Drive (removeIfThere, syncFolder, syncTogether, writeDurably)
+import Sediment.HashIndex (Directory, HashLayout (..), KeyCut (..), bucketBitsFor, buildIndex, buildPart, directoryBytes, directoryOf, recordOf)
+import Sediment.Lock (LockFailure, releaseLock, takeLock)
+import Sediment.Manifest (FileName, fileNameText)
+import Sediment.Manifest.Typed (ArrayEntry (..), IndexEntry (..), Manifest (..), RunEntry (..), SlotsEntry (..), Tier (..), encodeManifest, namedFiles)
+import Sediment.Names (arrayFile, indexFiles, isOurs, lockName, manifestName, runFiles, slotsFile)
+import Sediment.Run (closeRunWriter, keysEnd, openRunWriter, storedKeys, writeRecord)
+import Sediment.RunRecord (runRecord)
+import Sediment.Schema
+import Sediment.Seeded (Seed, newSeed)
+import Sediment.Slots (slotShape)
+import System.Directory (createDirectoryIfMissing, doesFileExist, listDirectory)
+import System.FilePath ((</>))
+import System.IO (BufferMode (BlockBuffering), Handle, IOMode (ReadMode, WriteMode), hClose, hSetBuffering, openBinaryFile, withBinaryFile)
+import System.Posix.Files (fileSize, getFileStatus)
+import System.Posix.Types (Fd)
+
+-- | A folder that is being built: its schema, its seed, the lock, and
+-- what is built so far.
+data Builder = Builder
+  { folder :: !FilePath,
+    schema :: !Schema,
+    seed :: !Seed,
+    lock :: !Fd,
+    state :: !(MVar State)
+  }
+
+-- | What a build has done so far.
+data State = State
+  { -- | the runs begun, and the bytes of each one ended
+    runsBegun :: !(Map Name (Maybe Word64)),
+    -- | the indexes begun, and the bucket bits and the count of records
+    -- of each one built
+    indexesBegun :: !(Map Name (Maybe (Int, Word64))),
+    -- | what went wrong, the last first
+    failures :: ![BuildFailure],
+    -- | whether 'commit' or 'abandon' was called
+    finished :: !Bool
+  }
+
+-- | Why a build was refused or failed.
+data BuildFailure
+  = -- | 'create': the folder has a manifest, at this path
+    ManifestThere !FilePath
+  | -- | 'create': the lock of the folder is held, or cannot be taken
+    Locked !LockFailure
+  | -- | the schema cannot be, or the manifest cannot be written, and why
+    BadSchema !String
+  | -- | a table was built wrong, and how: keys out of order, built twice,
+    -- a file of another size than its count
+    BadTable !Name !String
+  | -- | a table of the schema that was not built, or whose count or
+    -- bound was not given
+    NotBuilt !Name
+  | -- | a name that is no table of the schema, or a count or a bound for
+    -- a table that takes none
+    NotInSchema !Name
+  | -- | a file could not be read or written, and why
+    DriveFailed !String
+  | -- | the build was committed or abandoned already
+    Finished
+  deriving (Eq, Show)
+
+-- | What 'commit' writes in the manifest, besides the tables built.
+data Finish = Finish
+  { -- | the step that the tables end at
+    step :: !StepId,
+    -- | the steps that a fold leaves in the recent layer: the @keep@ of
+    -- the options that the folder will be opened with
+    keep :: !Int,
+    -- | the count of records of each array and each table of slots
+    counts :: [(Name, Word64)],
+    -- | the bound of each table of slots: the stamp that the fills of
+    -- the next step start at, above every stamp that the build wrote
+    bounds :: [(Name, Word64)],
+    -- | what the user keeps with the folder
+    tags :: [(ByteString, ByteString)]
+  }
+  deriving (Eq, Show)
+
+-- | Starts the build of a folder, made if it is not there: takes its
+-- lock and makes a new seed. Refused: a folder with a manifest, a lock
+-- that another holds, and a schema that a folder cannot have. The files
+-- of tables that a build which stopped left are deleted.
+create :: FilePath -> Schema -> IO (Either BuildFailure Builder)
+create folder schema = case checkSchema schema of
+  Left why -> pure (Left (BadSchema why))
+  Right () ->
+    try @IOException (createDirectoryIfMissing True folder) >>= \case
+      Left e -> pure (Left (DriveFailed (show e)))
+      Right () ->
+        takeLock (folder </> lockName) >>= \case
+          Left failure -> pure (Left (Locked failure))
+          Right lock ->
+            (locked lock `onException` releaseLock lock) >>= \case
+              Left failure -> releaseLock lock >> pure (Left failure)
+              Right builder -> pure (Right builder)
+  where
+    locked lock = do
+      there <- doesFileExist (folder </> manifestName)
+      if there
+        then pure (Left (ManifestThere (folder </> manifestName)))
+        else do
+          names <- listDirectory folder
+          forM_ (filter isOurs names) (removeIfThere . (folder </>))
+          syncFolder folder
+          seed <- newSeed
+          state <- newMVar State {runsBegun = Map.empty, indexesBegun = Map.empty, failures = [], finished = False}
+          pure (Right Builder {folder, schema, seed, lock, state})
+
+-- | Ends a build with no manifest, and lets the lock go: for a build
+-- that stops. The files stay until the next 'create'. Nothing after a
+-- 'commit'.
+abandon :: Builder -> IO ()
+abandon builder = do
+  wasDone <- modifyMVar builder.state (\state -> pure (state {finished = True}, state.finished))
+  unless wasDone (releaseLock builder.lock)
+
+-- | Checks the schema as the handle does, and that each table has files.
+checkSchema :: Schema -> Either String ()
+checkSchema schema = do
+  forM_ schema.arrays $ \spec -> do
+    _ <- arrayFile spec.name
+    unless (spec.recordSize >= 1) (Left ("the array " <> show spec.name <> " has records of fewer than 1 byte"))
+  forM_ schema.slots $ \spec -> do
+    _ <- slotsFile spec.name
+    either (Left . (("the slots " <> show spec.name <> ": ") <>)) (const (Right ())) (slotShape spec.recordSize spec.stampSize)
+  forM_ schema.indexes $ \spec -> do
+    _ <- indexFiles spec.name 0
+    unless (spec.fingerprint == 2) (Left ("the index " <> show spec.name <> " has a fingerprint of " <> show spec.fingerprint <> " bytes: this version keeps 2"))
+    unless (spec.keySize >= 1 && spec.payload >= 0) (Left ("the index " <> show spec.name <> " has keys of fewer than 1 byte, or a payload below 0"))
+    unless (spec.seeded || spec.keySize >= 8) (Left ("the index " <> show spec.name <> " takes its keys as they are, and they have fewer than 8 bytes: make it seeded"))
+  forM_ schema.runs $ \spec -> do
+    _ <- runFiles spec.name 0
+    unless (spec.keySize >= 1) (Left ("the run " <> show spec.name <> " has keys of fewer than 1 byte"))
+  twice "array" [spec.name | spec <- schema.arrays]
+  twice "slots" [spec.name | spec <- schema.slots]
+  twice "index" [spec.name | spec <- schema.indexes]
+  twice "run" [spec.name | spec <- schema.runs]
+  where
+    twice kind names = case [name | name : _ : _ <- group (sort names)] of
+      [] -> Right ()
+      name : _ -> Left ("the schema has two of the " <> kind <> " " <> show name)
+
+-- | The path of the file of an array or of a table of slots, which the
+-- caller writes itself: whole records, @ff@ bytes for an empty slot. The
+-- caller closes the file before 'commit', which syncs it: bytes still in
+-- a buffer of the caller would not be on the drive. Throws for a name
+-- that is neither an array nor a table of slots of the schema: that is a
+-- fault of the program.
+pathOf :: Builder -> Name -> FilePath
+pathOf builder name
+  | any (\spec -> spec.name == name) builder.schema.arrays = path (arrayFile name)
+  | any (\spec -> spec.name == name) builder.schema.slots = path (slotsFile name)
+  | otherwise = error ("Sediment.Build.pathOf: " <> show name <> " is neither an array nor a table of slots of the schema")
+  where
+    path = either error ((builder.folder </>) . fileNameText)
+
+-- | Notes a failure.
+failed :: Builder -> BuildFailure -> IO ()
+failed builder failure = modifyMVar_ builder.state (\state -> pure state {failures = failure : state.failures})
+
+-- | Begins a sorted run: an action that takes the next record, a key and
+-- its value, and one that ends the run. The keys must rise strictly, be
+-- of the key size of the run, and each value must have a byte: a base
+-- tier keeps no deletion. The records go from one thread. A record that
+-- is refused is noted, the records after it are not taken, and 'commit'
+-- gives the reason. Ending the run closes its file and writes its table
+-- of first keys; a second end does nothing.
+addRun :: Builder -> Name -> IO (ByteString -> ByteString -> IO (), IO ())
+addRun builder name = case [spec | spec <- builder.schema.runs, spec.name == name] of
+  [] -> failed builder (NotInSchema name) >> pure ignored
+  spec : _ -> do
+    begun <- modifyMVar builder.state $ \state ->
+      if
+        | state.finished -> pure (state, False)
+        | Map.member name state.runsBegun -> pure (state {failures = BadTable name "the run is built twice" : state.failures}, False)
+        | otherwise -> pure (state {runsBegun = Map.insert name Nothing state.runsBegun}, True)
+    if not begun
+      then pure ignored
+      else case runFiles name 0 of
+        Left why -> failed builder (BadSchema why) >> pure ignored
+        Right (file, keysFile) -> begin spec (builder.folder </> fileNameText file) (builder.folder </> fileNameText keysFile)
+  where
+    ignored = (\_ _ -> pure (), pure ())
+    begin :: RunSpec -> FilePath -> FilePath -> IO (ByteString -> ByteString -> IO (), IO ())
+    begin spec path keysPath = do
+      writer <- openRunWriter path spec.keySize
+      -- The key before, the first refusal, and whether the run ended
+      lastKey <- newIORef Nothing
+      refusal <- newIORef Nothing
+      ended <- newIORef False
+      let put key value =
+            readIORef refusal >>= \case
+              Just _ -> pure ()
+              Nothing -> do
+                before <- readIORef lastKey
+                let refuse why = writeIORef refusal (Just why)
+                if
+                  | BS.length key /= spec.keySize -> refuse ("a key of " <> show (BS.length key) <> " bytes, where the run has keys of " <> show spec.keySize)
+                  | BS.null value -> refuse ("the key " <> show key <> " has an empty value: a base tier keeps no deletion")
+                  | maybe False (key <=) before -> refuse ("the key " <> show key <> " is not above the key before it")
+                  | otherwise -> do
+                      writeIORef lastKey (Just (BS.copy key))
+                      writeRecord writer (runRecord key value)
+          end =
+            readIORef ended >>= \case
+              True -> pure ()
+              False -> do
+                writeIORef ended True
+                table <- closeRunWriter writer
+                why <- readIORef refusal
+                case (why, table) of
+                  (Just reason, _) -> failed builder (BadTable name reason)
+                  (Nothing, Left reason) -> failed builder (BadTable name reason)
+                  (Nothing, Right keys) ->
+                    try @IOException (BS.writeFile keysPath (storedKeys keys)) >>= \case
+                      Left e -> failed builder (DriveFailed (show e))
+                      Right () -> modifyMVar_ builder.state (\state -> pure state {runsBegun = Map.insert name (Just (fromIntegral (keysEnd keys))) state.runsBegun})
+      pure (put, end)
+
+-- | The most bytes of the cut records of a part of a hash index that
+-- 'addIndex' sorts in memory at once: 256 MiB. The sort and the part
+-- built from it take about three times as much.
+indexPartBytes :: Int
+indexPartBytes = 256 * 1024 * 1024
+
+-- | Builds a hash index from files of its records, each a key of the key
+-- size of the index then a payload of its size, in any order, with the
+-- seed of the build for a seeded index. The files are only read. A file
+-- that is not whole records, or that cannot be read, is noted, and
+-- 'commit' gives the reason.
+addIndex :: Builder -> Name -> [FilePath] -> IO ()
+addIndex = addIndexWith indexPartBytes
+
+-- | 'addIndex' with the most bytes of cut records of a part that is
+-- sorted in memory ('indexPartBytes').
+addIndexWith :: Int -> Builder -> Name -> [FilePath] -> IO ()
+addIndexWith partBytes builder name paths = case [spec | spec <- builder.schema.indexes, spec.name == name] of
+  [] -> failed builder (NotInSchema name)
+  spec : _ -> do
+    begun <- modifyMVar builder.state $ \state ->
+      if
+        | state.finished -> pure (state, False)
+        | Map.member name state.indexesBegun -> pure (state {failures = BadTable name "the index is built twice" : state.failures}, False)
+        | otherwise -> pure (state {indexesBegun = Map.insert name Nothing state.indexesBegun}, True)
+    when begun $ case indexFiles name 0 of
+      Left why -> failed builder (BadSchema why)
+      Right (file, directory) ->
+        try @IOException (writeIndex partBytes builder.seed spec paths (builder.folder </> fileNameText file) (builder.folder </> fileNameText directory)) >>= \case
+          Left e -> failed builder (DriveFailed (show e))
+          Right (Left why) -> failed builder (BadTable name why)
+          Right (Right built) -> modifyMVar_ builder.state (\state -> pure state {indexesBegun = Map.insert name (Just built) state.indexesBegun})
+
+-- | Writes the index file and the directory of an index from the files
+-- of its records: its bucket bits and its count of records, or why the
+-- files are not its records.
+writeIndex :: Int -> Seed -> IndexSpec -> [FilePath] -> FilePath -> FilePath -> IO (Either String (Int, Word64))
+writeIndex partBytes seed spec paths indexPath directoryPath = do
+  sizes <- forM paths (fmap (fromIntegral . fileSize) . getFileStatus)
+  case [path | (path, size) <- zip paths sizes, size `mod` inSize /= 0] of
+    path : _ -> pure (Left (path <> " is not whole records of " <> show inSize <> " bytes"))
+    [] -> do
+      let count = sum sizes `div` inSize
+          layout = HashLayout {bucketBits = bucketBitsFor count, payloadSize = spec.payload, cut = if spec.seeded then Seeded seed else AsIs}
+          -- The fewest first bits of the buckets that cut the records in
+          -- parts of partBytes at most, and no more bits than the buckets
+          partBits = length (takeWhile (\b -> count * cutSize > max 1 partBytes * 2 ^ b) [0 .. layout.bucketBits - 1])
+      result <-
+        if partBits == 0
+          then do
+            records <- BS.concat . concat <$> forM paths (\path -> cutFile layout path (\cut -> pure [cut]))
+            case buildIndex layout records of
+              Left why -> pure (Left why)
+              Right (index, directory) -> Right directory <$ BS.writeFile indexPath index
+          else inParts layout partBits
+      case result of
+        Left why -> pure (Left why)
+        Right directory -> do
+          BS.writeFile directoryPath (directoryBytes directory)
+          pure (Right (layout.bucketBits, fromIntegral count))
+  where
+    inSize = spec.keySize + spec.payload
+    cutSize = 8 + spec.payload
+    -- The cut records of a file, chunk by chunk, each chunk given to an
+    -- action, whose answers are joined in order
+    cutFile :: HashLayout -> FilePath -> (ByteString -> IO [a]) -> IO [a]
+    cutFile layout path each = withBinaryFile path ReadMode $ \handle -> do
+      let chunk = inSize * max 1 (4 * 1024 * 1024 `div` inSize)
+          go answers = do
+            bytes <- BS.hGet handle chunk
+            if BS.null bytes
+              then pure (concat (reverse answers))
+              else do
+                cut <- either (ioError . userError . ((path <> ": ") <>)) pure (cutChunk layout bytes)
+                answer <- each cut
+                go (answer : answers)
+      go []
+    cutChunk layout bytes =
+      BS.concat
+        <$> mapM
+          (\i -> let record = BS.drop (i * inSize) bytes in recordOf layout (BS.take spec.keySize record) (BS.take spec.payload (BS.drop spec.keySize record)))
+          [0 .. BS.length bytes `div` inSize - 1]
+    -- The cut records spread over the files of the parts by the first
+    -- bits of their buckets, then each part sorted and written at the end
+    -- of the index, in the order of the buckets
+    inParts :: HashLayout -> Int -> IO (Either String Directory)
+    inParts layout partBits = do
+      let parts = 2 ^ partBits :: Int
+          partPath k = indexPath <> "." <> show k <> ".new"
+          bucketsOfPart = 2 ^ (layout.bucketBits - partBits) :: Int
+      flip finally (forM_ [0 .. parts - 1] (removeIfThere . partPath)) $ do
+        bracket (V.generateM parts (openBuffered . partPath)) (V.mapM_ hClose) $ \handles ->
+          forM_ paths $ \path -> cutFile layout path $ \cut -> do
+            forM_ [0 .. BS.length cut `div` cutSize - 1] $ \i -> do
+              let record = BS.take cutSize (BS.drop (i * cutSize) cut)
+              BS.hPut (handles V.! fromIntegral (prefixOf record `shiftR` (64 - partBits))) record
+            pure ([] :: [()])
+        built <- bracket (openBuffered indexPath) hClose $ \index ->
+          foldM
+            ( \done k -> case done of
+                Left why -> pure (Left why)
+                Right counts -> do
+                  records <- BS.readFile (partPath k)
+                  removeIfThere (partPath k)
+                  case buildPart layout (k * bucketsOfPart) ((k + 1) * bucketsOfPart) records of
+                    Left why -> pure (Left why)
+                    Right (bytes, partCounts) -> BS.hPut index bytes >> pure (Right (partCounts : counts))
+            )
+            (Right [])
+            [0 .. parts - 1]
+        pure (built >>= directoryOf layout . VU.concat . reverse)
+    openBuffered :: FilePath -> IO Handle
+    openBuffered path = do
+      handle <- openBinaryFile path WriteMode
+      hSetBuffering handle (BlockBuffering (Just (64 * 1024)))
+      pure handle
+
+-- | The first 8 bytes of a record, most significant first.
+prefixOf :: ByteString -> Word64
+prefixOf bytes = foldl (\n i -> n `shiftL` 8 .|. fromIntegral (unsafeIndex bytes i)) 0 [0 .. 7]
+
+-- | The writes to the drive of a commit, in their order: the files that
+-- the manifest names with the names of the folder, then the manifest.
+-- Tests wrap them to see the order.
+data Syncs = Syncs
+  { -- | has the system write these files of a folder, and the names of
+    -- the folder, to the drive
+    syncFiles :: FilePath -> [FilePath] -> IO (),
+    -- | writes the manifest at a path so that it is there whole or not
+    -- at all: under another name, synced, renamed, then the folder synced
+    writeManifest :: FilePath -> ByteString -> IO ()
+  }
+
+-- | The writes of a commit to the drive: 'syncTogether', then
+-- 'writeDurably'.
+driveSyncs :: Syncs
+driveSyncs = Syncs {syncFiles = syncTogether, writeManifest = writeDurably}
+
+-- | Ends the build: checks that every table of the schema was built,
+-- that every count and bound was given once and only for a table that
+-- takes it, and that each file has the size of its count; deletes the
+-- files of tables that the manifest will not name; has the system write
+-- every file that it names and the names of the folder to the drive;
+-- then writes the manifest, of generation 0, whose rename commits the
+-- folder, and syncs the folder. The files of 'pathOf' must be closed
+-- before. The lock is let go, whatever the answer: a build that fails
+-- starts again with 'create'.
+commit :: Builder -> Finish -> IO (Either BuildFailure ())
+commit = commitWith driveSyncs
+
+-- | 'commit' with these writes to the drive.
+commitWith :: Syncs -> Builder -> Finish -> IO (Either BuildFailure ())
+commitWith syncs builder finish = do
+  state <- modifyMVar builder.state (\state -> pure (state {finished = True}, state))
+  if state.finished
+    then pure (Left Finished)
+    else flip finally (releaseLock builder.lock) $ case reverse state.failures of
+      failure : _ -> pure (Left failure)
+      [] ->
+        try @IOException (written state) >>= \case
+          Left e -> pure (Left (DriveFailed (show e)))
+          Right result -> pure result
+  where
+    schema = builder.schema
+    folder = builder.folder
+    pathIn :: FileName -> FilePath
+    pathIn name = folder </> fileNameText name
+    -- The manifest, once every file is checked and on the drive
+    written state = case checks state >>= \manifest -> (,) manifest <$> either (Left . BadSchema) Right (encodeManifest manifest) of
+      Left failure -> pure (Left failure)
+      Right (manifest, bytes) -> do
+        wrong <- fmap concat . forM (fileSizes manifest) $ \(name, file, size) -> do
+          there <- doesFileExist (pathIn file)
+          if not there
+            then pure [BadTable name (fileNameText file <> " is not there")]
+            else do
+              actual <- fromIntegral . fileSize <$> getFileStatus (pathIn file)
+              pure [BadTable name (fileNameText file <> " has " <> show actual <> " bytes, where its count gives " <> show size) | actual /= size]
+        case wrong of
+          failure : _ -> pure (Left failure)
+          [] -> do
+            let kept = map fileNameText (namedFiles manifest)
+            names <- listDirectory folder
+            forM_ [name | name <- names, isOurs name, name `notElem` kept] (removeIfThere . (folder </>))
+            syncs.syncFiles folder kept
+            syncs.writeManifest (folder </> manifestName) bytes
+            pure (Right ())
+    -- The manifest of what was built, or the first table that is wrong
+    checks :: State -> Either BuildFailure Manifest
+    checks state = do
+      given "count" finish.counts ([spec.name | spec <- schema.arrays] <> [spec.name | spec <- schema.slots])
+      given "bound" finish.bounds [spec.name | spec <- schema.slots]
+      arrays <- forM schema.arrays $ \spec -> do
+        count <- lookupIn spec.name finish.counts
+        file <- named (arrayFile spec.name)
+        pure ArrayEntry {name = spec.name, file, recordSize = spec.recordSize, count}
+      slots <- forM schema.slots $ \spec -> do
+        count <- lookupIn spec.name finish.counts
+        bound <- lookupIn spec.name finish.bounds
+        file <- named (slotsFile spec.name)
+        pure SlotsEntry {name = spec.name, file, recordSize = spec.recordSize, stampSize = spec.stampSize, count, bound}
+      indexes <- forM schema.indexes $ \spec -> case Map.lookup spec.name state.indexesBegun of
+        Just (Just (bucketBits, count)) -> do
+          (file, directory) <- named (indexFiles spec.name 0)
+          pure IndexEntry {name = spec.name, tier = Base, file, directory, bucketBits, fingerprint = spec.fingerprint, payload = spec.payload, count, seeded = spec.seeded}
+        _ -> Left (NotBuilt spec.name)
+      runs <- forM schema.runs $ \spec -> case Map.lookup spec.name state.runsBegun of
+        Just (Just bytes) -> do
+          (file, keys) <- named (runFiles spec.name 0)
+          pure RunEntry {name = spec.name, tier = Base, file, keys, keySize = spec.keySize, count = bytes}
+        Just Nothing -> Left (BadTable spec.name "the run was not ended")
+        Nothing -> Left (NotBuilt spec.name)
+      pure
+        Manifest
+          { generation = 0,
+            seed = builder.seed,
+            keep = finish.keep,
+            step = Just (finish.step.height, finish.step.hash),
+            arrays,
+            slots,
+            indexes,
+            runs,
+            tags = finish.tags
+          }
+    named :: Either String a -> Either BuildFailure a
+    named = either (Left . BadSchema) Right
+    lookupIn name pairs = maybe (Left (NotBuilt name)) Right (lookup name pairs)
+    -- Each name given once, and only for a table that takes it
+    given :: String -> [(Name, Word64)] -> [Name] -> Either BuildFailure ()
+    given what pairs takers = do
+      forM_ pairs $ \(name, _) -> unless (name `elem` takers) (Left (NotInSchema name))
+      case [name | name : _ : _ <- group (sort (map fst pairs))] of
+        [] -> pure ()
+        name : _ -> Left (BadTable name ("the " <> what <> " is given twice"))
+    -- Every file of the manifest with its table and the bytes that its
+    -- count gives
+    fileSizes :: Manifest -> [(Name, FileName, Int)]
+    fileSizes manifest =
+      [(entry.name, entry.file, fromIntegral entry.count * entry.recordSize) | entry <- manifest.arrays]
+        <> [(entry.name, entry.file, fromIntegral entry.count * entry.recordSize) | entry <- manifest.slots]
+        <> concat
+          [ [ (entry.name, entry.file, fromIntegral entry.count * (2 + entry.payload)),
+              (entry.name, entry.directory, 5 * (2 ^ entry.bucketBits + 1))
+            ]
+          | entry <- manifest.indexes
+          ]
+        <> [(entry.name, entry.file, fromIntegral entry.count) | entry <- manifest.runs]

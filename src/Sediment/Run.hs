@@ -104,6 +104,13 @@ module Sediment.Run
     sortedStream,
     collect,
 
+    -- * Writing a file
+    RunWriter,
+    openRunWriter,
+    writeRecord,
+    closeRunWriter,
+    writeStream,
+
     -- * Records put into a part of a file
     mergeFixed,
     Edit (..),
@@ -126,12 +133,15 @@ module Sediment.Run
   )
 where
 
+import Control.Exception (onException)
 import Control.Monad (unless, when)
 import Data.Bits (shiftL, shiftR, (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Builder (Builder, byteString, toLazyByteString, word16BE, word32BE)
 import Data.ByteString.Lazy qualified as BL
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import System.IO (BufferMode (BlockBuffering), Handle, IOMode (WriteMode), hClose, hSetBuffering, openBinaryFile)
 
 -- | The most bytes of a block, unless one key alone has more: 4,096, the
 -- size of a page of the system and of a block of most drives, so that the
@@ -730,3 +740,53 @@ cutsOf keys size = go 0 1
       | block >= count = []
       | entryOffset keys block - from >= max 1 size = (entryOffset keys block, entryKey keys block) : go (entryOffset keys block) (block + 1)
       | otherwise = go from (block + 1)
+
+-- | A sorted file that is being written, record by record, with its
+-- table built as the records come: for records that come from elsewhere
+-- one by one, such as those that the first build of a folder is given
+-- ("Sediment.Build"). It holds no record, only the table.
+data RunWriter = RunWriter
+  { handle :: !Handle,
+    filling :: !(IORef Filling)
+  }
+
+-- | A new sorted file at a path, for keys of a size: empty, made if it
+-- is not there, cut to nothing if it is.
+openRunWriter :: FilePath -> Int -> IO RunWriter
+openRunWriter path keySize = do
+  handle <- openBinaryFile path WriteMode
+  hSetBuffering handle (BlockBuffering (Just (256 * blockSize)))
+  filling <- newIORef (noRecords keySize)
+  pure RunWriter {handle, filling}
+
+-- | Writes the next record of the file, which starts with its key. A
+-- record that 'addRecord' refuses is not written, nor any after it:
+-- 'closeRunWriter' gives the reason.
+writeRecord :: RunWriter -> ByteString -> IO ()
+writeRecord writer record = do
+  filling <- readIORef writer.filling
+  case filling.refused of
+    Just _ -> pure ()
+    Nothing -> do
+      let added = addRecord (BS.take filling.keySize record) (BS.length record) filling
+      writeIORef writer.filling added
+      case added.refused of
+        Just _ -> pure ()
+        Nothing -> BS.hPut writer.handle record
+
+-- | Closes the file, and gives its table, or why the records written do
+-- not make a sorted file ('firstKeys'). The file is not synced.
+closeRunWriter :: RunWriter -> IO (Either String FirstKeys)
+closeRunWriter writer = do
+  hClose writer.handle
+  firstKeys <$> readIORef writer.filling
+
+-- | Writes a stream to a file at a path, and gives its table, or why
+-- the records do not make a sorted file. The file is not synced.
+writeStream :: FilePath -> Int -> Stream -> IO (Either String FirstKeys)
+writeStream path keySize stream = do
+  writer <- openRunWriter path keySize
+  let go (Record record rest) = writeRecord writer record >> go rest
+      go (End _) = pure ()
+  go stream `onException` hClose writer.handle
+  closeRunWriter writer

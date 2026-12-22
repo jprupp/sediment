@@ -48,7 +48,9 @@
 -- same seed at the build of a record ('recordOf') and at the lookup
 -- ('candidates').
 --
--- An index is built whole from its records, in any order ('buildIndex').
+-- An index is built whole from its records, in any order ('buildIndex'),
+-- or part by part, a range of buckets at a time, when its records do not
+-- fit in memory ('buildPart', 'directoryOf').
 -- The records of an index can be taken back out ('indexRecords'), so a
 -- fold makes the recent index of a kind again from the one before it and
 -- its new records, and a join makes a new base from both tiers.
@@ -61,6 +63,8 @@ module Sediment.HashIndex
 
     -- * Building
     buildIndex,
+    buildPart,
+    directoryOf,
     indexRecords,
 
     -- * Lookups
@@ -177,13 +181,36 @@ checkLayout layout = do
 -- the same first 8 bytes is not specified.
 buildIndex :: HashLayout -> ByteString -> Either String (ByteString, Directory)
 buildIndex layout records = do
+  (index, counts) <- buildPart layout 0 (bucketCount layout) records
+  directory <- directoryOf layout counts
+  pure (index, directory)
+
+-- | A part of an index: the records of the buckets from a first one to
+-- before a last one, from records of 'recordOf' in any order, as
+-- 'buildIndex' makes them, and the count of records of each of these
+-- buckets. The parts of the buckets in their order, one after the other,
+-- are the index, and their counts give its directory ('directoryOf'):
+-- so an index that does not fit in memory is built part by part. A
+-- record of another bucket is refused.
+buildPart ::
+  HashLayout ->
+  -- | the first bucket of the part
+  Int ->
+  -- | the bucket after the last one of the part
+  Int ->
+  ByteString ->
+  Either String (ByteString, VU.Vector Int)
+buildPart layout from to records = do
   checkLayout layout
+  unless (0 <= from && from <= to && to <= bucketCount layout) (Left "the buckets of a part of a hash index are not inside its layout")
   when (BS.length records `mod` recordSize layout /= 0) (Left "the records of a hash index are not whole")
   sorted <- either (Left . ("the records of a hash index do not sort: " <>) . show) Right (sortRecords (Layout (recordSize layout) 0 8) records)
   let count = BS.length sorted `div` recordSize layout
       record i = BS.take (recordSize layout) (BS.drop (i * recordSize layout) sorted)
       prefixes = VU.generate count (prefixOf . record)
-      index = unsafeCreate (count * storedSize layout) $ \out ->
+      outside prefix = let bucket = bucketOf layout prefix in bucket < from || bucket >= to
+  when (VU.any outside prefixes) (Left "a record of a part of a hash index is of a bucket outside the part")
+  let index = unsafeCreate (count * storedSize layout) $ \out ->
         unsafeUseAsCString sorted $ \input ->
           forM_ [0 .. count - 1] $ \i -> do
             let fingerprint = fingerprintOf layout (prefixes VU.! i)
@@ -191,11 +218,21 @@ buildIndex layout records = do
             pokeByteOff out at (fromIntegral (fingerprint `shiftR` 8) :: Word8)
             pokeByteOff out (at + 1) (fromIntegral fingerprint :: Word8)
             copyBytes (out `plusPtr` (at + 2)) (castPtr input `plusPtr` (i * recordSize layout + 8) :: Ptr Word8) layout.payloadSize
-      starts = unsafePerformIO $ do
-        counts <- VUM.replicate (bucketCount layout + 1) (0 :: Int)
-        VU.forM_ prefixes $ \prefix -> VUM.modify counts (+ 1) (bucketOf layout prefix + 1)
-        VU.scanl1' (+) <$> VU.unsafeFreeze counts
-  pure (index, Directory {layout, starts = VU.map (* storedSize layout) starts})
+      counts = unsafePerformIO $ do
+        counted <- VUM.replicate (to - from) (0 :: Int)
+        VU.forM_ prefixes $ \prefix -> VUM.modify counted (+ 1) (bucketOf layout prefix - from)
+        VU.unsafeFreeze counted
+  pure (index, counts)
+
+-- | The directory of an index from the count of records of each of its
+-- buckets, in their order. Refused: another count of buckets than the
+-- layout's, a count below 0, and a layout that cannot be.
+directoryOf :: HashLayout -> VU.Vector Int -> Either String Directory
+directoryOf layout counts = do
+  checkLayout layout
+  unless (VU.length counts == bucketCount layout) (Left "the counts of a hash index are not one for each bucket of its layout")
+  when (VU.any (< 0) counts) (Left "a bucket of a hash index has a count below 0")
+  pure Directory {layout, starts = VU.scanl' (+) 0 (VU.map (* storedSize layout) counts)}
 
 -- | The records of an index, as 'buildIndex' takes them, with the bits of
 -- each key past its fingerprint as zeros: an index built again from them

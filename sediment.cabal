@@ -43,6 +43,7 @@ library
       Sediment
       Sediment.Array
       Sediment.Buckets
+      Sediment.Build
       Sediment.CacheFirst
       Sediment.Drive
       Sediment.File
@@ -50,8 +51,10 @@ library
       Sediment.Handle
       Sediment.HashIndex
       Sediment.Join
+      Sediment.Lock
       Sediment.Manifest
       Sediment.Manifest.Typed
+      Sediment.Names
       Sediment.Packed
       Sediment.Parallel
       Sediment.Recent
@@ -95,6 +98,7 @@ test-suite spec
   other-modules:
       Sediment.Backoff
       Sediment.BucketsSpec
+      Sediment.BuildSpec
       Sediment.CacheFirstSpec
       Sediment.DriveSpec
       Sediment.FileSpec

@@ -1,0 +1,347 @@
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE OverloadedRecordDot #-}
+{-# LANGUAGE OverloadedStrings #-}
+
+-- | The first build of a folder: a folder with every kind of table, read
+-- back with the low-level readers record by record; its manifest; the
+-- refusals; the order of the writes of the commit; and a seeded index
+-- that finds every key.
+module Sediment.BuildSpec (spec) where
+
+import Control.Monad (forM, forM_)
+import Data.Bits (shiftR, xor)
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as BC
+import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.List (sort)
+import Data.Word (Word64, Word8)
+import Sediment.Array (recordsAt)
+import Sediment.Build
+import Sediment.File (bytesFile)
+import Sediment.Folder (withFolder)
+import Sediment.HashIndex (HashIndex (..), HashLayout (..), KeyCut (..), bucketBitsFor, candidates, loadDirectory)
+import Sediment.Lock (LockFailure (..))
+import Sediment.Manifest (fileNameText)
+import Sediment.Manifest.Typed (IndexEntry (..), Manifest (..), RunEntry (..), SlotsEntry (..), Tier (..), decodeManifest, namedFiles)
+import Sediment.Run (FirstKeys, Span (..), blockOf, loadKeys)
+import Sediment.RunRecord (runRecordAt)
+import Sediment.Schema (ArraySpec (..), IndexSpec (..), Name, RunSpec (..), Schema (..), SlotSpec (..), StepId (..))
+import Sediment.Slots (readSlots, slotShape)
+import System.Directory (createDirectory, doesFileExist, listDirectory)
+import System.FilePath ((</>))
+import Test.Hspec
+import Test.Hspec.QuickCheck (modifyMaxSuccess, prop)
+import Test.QuickCheck (Positive (..), ioProperty)
+
+spec :: Spec
+spec = do
+  describe "a first build" $ do
+    it "reads back every record of every kind of table" $ withFolder $ \temporary -> do
+      let folder = temporary </> "store"
+      inputs <- txidInputs temporary
+      Right () <- buildAll folder inputs >>= \builder -> commit builder finish
+      Right manifest <- decodeManifest <$> BS.readFile (folder </> "manifest")
+      -- The array
+      blocks <- BS.readFile (folder </> "blocks.arr")
+      forM_ (zip [0 ..] blockRecords) $ \(i, record) -> recordsAt (bytesFile blocks) 4 i 1 `shouldReturn` record
+      -- The slots, as the bound of the manifest sees them
+      slots <- BS.readFile (folder </> "spenders.slt")
+      Right shape <- pure (slotShape 8 4)
+      [entry] <- pure manifest.slots
+      entry.bound `shouldBe` 10
+      readSlots (bytesFile slots) shape entry.bound 0 6 `shouldReturn` map snd slotRecords
+      -- The indexes: every key among its candidates
+      forM_ [("txids", txids, Seeded manifest.seed), ("plain", plainKeys, AsIs)] $ \(name, keys, cut) -> do
+        [index] <- pure [e | e <- manifest.indexes, e.name == name]
+        (index.tier, index.count, index.bucketBits) `shouldBe` (Base, fromIntegral (length keys), bucketBitsFor (length keys))
+        found <- lookups folder index cut keys
+        found `shouldBe` replicate (length keys) True
+      -- The run: each key from the block that its table gives
+      [run] <- pure manifest.runs
+      runBytes <- BS.readFile (folder </> "addresses.0.run")
+      Right table <- loadKeys 3 (fromIntegral run.count) <$> BS.readFile (folder </> "addresses.0.keys")
+      forM_ runRecords $ \(key, value) -> valueIn table runBytes key `shouldBe` Right (Just value)
+      valueIn table runBytes "\0\0\1" `shouldBe` Right Nothing
+    it "writes a manifest that names exactly the files of the folder" $ withFolder $ \temporary -> do
+      let folder = temporary </> "store"
+      inputs <- txidInputs temporary
+      Right () <- buildAll folder inputs >>= \builder -> commit builder finish
+      Right manifest <- decodeManifest <$> BS.readFile (folder </> "manifest")
+      (manifest.generation, manifest.keep, manifest.step, manifest.tags) `shouldBe` (0, 3, Just (7, "\1\2"), [("store-version", "35")])
+      files <- listDirectory folder
+      sort files `shouldBe` sort (["manifest", "writer.lock"] <> map fileNameText (namedFiles manifest))
+      sort (map fileNameText (namedFiles manifest))
+        `shouldBe` sort ["blocks.arr", "spenders.slt", "txids.0.idx", "txids.0.dir", "plain.0.idx", "plain.0.dir", "addresses.0.run", "addresses.0.keys"]
+    it "syncs every file that the manifest names before it writes the manifest" $ withFolder $ \temporary -> do
+      let folder = temporary </> "store"
+      inputs <- txidInputs temporary
+      events <- newIORef []
+      let syncs =
+            Syncs
+              { syncFiles = \at names -> modifyIORef' events (Left names :) >> driveSyncs.syncFiles at names,
+                writeManifest = \path bytes -> modifyIORef' events (Right path :) >> driveSyncs.writeManifest path bytes
+              }
+      Right () <- buildAll folder inputs >>= \builder -> commitWith syncs builder finish
+      Right manifest <- decodeManifest <$> BS.readFile (folder </> "manifest")
+      readIORef events >>= \case
+        [Right path, Left names] -> do
+          path `shouldBe` folder </> "manifest"
+          sort names `shouldBe` sort (map fileNameText (namedFiles manifest))
+        other -> expectationFailure ("the writes of the commit were " <> show other)
+    it "lets the lock go, so that the next build may start" $ withFolder $ \folder -> do
+      Right builder <- create folder runOnly
+      (put, end) <- addRun builder "addresses"
+      put "\0\0\2" "b"
+      end
+      commit builder bare `shouldReturn` Right ()
+      Right again <- create (folder </> "other") runOnly
+      abandon again
+      Right _ <- create (folder </> "other") runOnly
+      pure ()
+  describe "refusals" $ do
+    it "refuses a folder with a manifest" $ withFolder $ \folder -> do
+      Right builder <- create folder runOnly
+      (_, end) <- addRun builder "addresses"
+      end
+      Right () <- commit builder bare
+      fmap (const ()) <$> create folder runOnly `shouldReturn` Left (ManifestThere (folder </> "manifest"))
+    it "refuses a folder that another build holds" $ withFolder $ \folder -> do
+      Right builder <- create folder runOnly
+      fmap (const ()) <$> create folder runOnly `shouldReturn` Left (Locked (LockHeld (folder </> "writer.lock")))
+      abandon builder
+    it "refuses keys out of order" $ withFolder $ \folder -> do
+      Right builder <- create folder runOnly
+      (put, end) <- addRun builder "addresses"
+      put "\0\0\2" "b"
+      put "\0\0\1" "a"
+      end
+      commit builder bare `shouldReturnLeft` isBadTable "addresses"
+    it "refuses a key twice, a key of another size and an empty value" $ do
+      forM_ [[("\0\0\2", "b"), ("\0\0\2", "c")], [("\0\2", "b")], [("\0\0\2", "")]] $ \records -> withFolder $ \folder -> do
+        Right builder <- create folder runOnly
+        (put, end) <- addRun builder "addresses"
+        mapM_ (uncurry put) records
+        end
+        commit builder bare `shouldReturnLeft` isBadTable "addresses"
+    it "refuses a table that was not built" $ withFolder $ \temporary -> do
+      let folder = temporary </> "store"
+      inputs <- txidInputs temporary
+      Right builder <- create folder schema
+      writeArrays builder
+      addIndexWith 1000 builder "txids" inputs
+      runAll builder
+      commit builder finish `shouldReturn` Left (NotBuilt "plain")
+    it "refuses a run that was not ended" $ withFolder $ \folder -> do
+      Right builder <- create folder runOnly
+      _ <- addRun builder "addresses"
+      commit builder bare `shouldReturnLeft` isBadTable "addresses"
+    it "refuses a count that disagrees with the size of the file" $ withFolder $ \temporary -> do
+      let folder = temporary </> "store"
+      inputs <- txidInputs temporary
+      builder <- buildAll folder inputs
+      commit builder (finishWith [("blocks", 6), ("spenders", 6)] finish.bounds) `shouldReturnLeft` isBadTable "blocks"
+    it "refuses a missing bound, a count for no table, and a count twice" $ do
+      forM_
+        [ (finishWith finish.counts [], (== NotBuilt "spenders")),
+          (finishWith (("nothing", 1) : finish.counts) finish.bounds, (== NotInSchema "nothing")),
+          (finishWith finish.counts (("blocks", 1) : finish.bounds), (== NotInSchema "blocks")),
+          (finishWith (("blocks", 5) : finish.counts) finish.bounds, isBadTable "blocks")
+        ]
+        $ \(wrong, expected) -> withFolder $ \temporary -> do
+          let folder = temporary </> "store"
+          inputs <- txidInputs temporary
+          builder <- buildAll folder inputs
+          commit builder wrong `shouldReturnLeft` expected
+    it "refuses bucket files that are not whole records" $ withFolder $ \temporary -> do
+      let folder = temporary </> "store"
+          input = temporary </> "short"
+      BS.writeFile input (BS.replicate 37 1)
+      Right builder <- create folder Schema {arrays = [], slots = [], indexes = [plainSpec], runs = []}
+      addIndex builder "plain" [input]
+      commit builder bare `shouldReturnLeft` isBadTable "plain"
+    it "refuses a commit after a commit" $ withFolder $ \folder -> do
+      Right builder <- create folder runOnly
+      (_, end) <- addRun builder "addresses"
+      end
+      Right () <- commit builder bare
+      commit builder bare `shouldReturn` Left Finished
+    it "refuses a schema with an index of short keys taken as they are" $ withFolder $ \folder ->
+      fmap (const ()) <$> create folder Schema {arrays = [], slots = [], indexes = [IndexSpec {name = "plain", keySize = 4, fingerprint = 2, payload = 2, seeded = False}], runs = []} `shouldReturnLeft` isBadSchema
+    it "deletes what a build that stopped left" $ withFolder $ \folder -> do
+      Right builder <- create folder runOnly
+      (put, _) <- addRun builder "addresses"
+      put "\0\0\2" "b"
+      abandon builder
+      BS.writeFile (folder </> "stale.3.idx") "x"
+      Right again <- create folder runOnly
+      doesFileExist (folder </> "stale.3.idx") `shouldReturn` False
+      doesFileExist (folder </> "addresses.0.run") `shouldReturn` False
+      abandon again
+  describe "a seeded index" $
+    modifyMaxSuccess (const 10) $
+      prop "finds every key, in one part or in several" $ \(Positive n) (Positive partBytes) -> ioProperty . withFolder $ \temporary -> do
+        let keys = [BC.pack ("key-" <> show i) | i <- [1 .. n * 37 :: Int]]
+            seededSpec = IndexSpec {name = "names", keySize = 12, fingerprint = 2, payload = 4, seeded = True}
+            -- Keys of one size: padded to 12 bytes
+            padded = map (\key -> BS.take 12 (key <> BS.replicate 12 0)) keys
+            folder = temporary </> "store"
+        BS.writeFile (temporary </> "in") (BS.concat [key <> payloadOf i | (i, key) <- zip [0 ..] padded])
+        Right builder <- create folder Schema {arrays = [], slots = [], indexes = [seededSpec], runs = []}
+        addIndexWith (partBytes * 50) builder "names" [temporary </> "in"]
+        Right () <- commit builder bare
+        Right manifest <- decodeManifest <$> BS.readFile (folder </> "manifest")
+        [index] <- pure manifest.indexes
+        found <- lookups folder index (Seeded manifest.seed) padded
+        pure (found == replicate (length padded) True)
+
+infix 1 `shouldReturnLeft`
+
+-- | A left answer that satisfies a test.
+shouldReturnLeft :: (Show a) => IO (Either BuildFailure a) -> (BuildFailure -> Bool) -> Expectation
+shouldReturnLeft action check =
+  action >>= \case
+    Left failure | check failure -> pure ()
+    other -> expectationFailure ("got " <> show other)
+
+isBadTable :: Name -> BuildFailure -> Bool
+isBadTable name = \case
+  BadTable other _ -> other == name
+  _ -> False
+
+isBadSchema :: BuildFailure -> Bool
+isBadSchema = \case
+  BadSchema _ -> True
+  _ -> False
+
+-- | Every kind of table: an array of 4 bytes, slots of 8 with a stamp of
+-- 4, a seeded index of 32-byte keys, one of 8-byte keys as they are, and
+-- a run of 3-byte keys.
+schema :: Schema
+schema =
+  Schema
+    { arrays = [ArraySpec {name = "blocks", recordSize = 4}],
+      slots = [SlotSpec {name = "spenders", recordSize = 8, stampSize = 4}],
+      indexes = [IndexSpec {name = "txids", keySize = 32, fingerprint = 2, payload = 4, seeded = True}, plainSpec],
+      runs = [runSpec]
+    }
+
+plainSpec :: IndexSpec
+plainSpec = IndexSpec {name = "plain", keySize = 8, fingerprint = 2, payload = 2, seeded = False}
+
+runSpec :: RunSpec
+runSpec = RunSpec {name = "addresses", keySize = 3, combine = \_ _ newer -> newer}
+
+-- | A schema of the run alone.
+runOnly :: Schema
+runOnly = Schema {arrays = [], slots = [], indexes = [], runs = [runSpec]}
+
+finish :: Finish
+finish = finishWith [("blocks", 5), ("spenders", 6)] [("spenders", 10)]
+
+-- | The finish of the tests with these counts and bounds.
+finishWith :: [(Name, Word64)] -> [(Name, Word64)] -> Finish
+finishWith counts bounds = Finish {step = StepId 7 "\1\2", keep = 3, counts, bounds, tags = [("store-version", "35")]}
+
+-- | The finish of a folder with no arrays and no slots.
+bare :: Finish
+bare = finishWith [] []
+
+blockRecords :: [ByteString]
+blockRecords = [BS.pack [i, i, i, i] | i <- [1 .. 5]]
+
+-- | Six slots: their records, and what a view of bound 10 sees.
+slotRecords :: [(ByteString, Maybe ByteString)]
+slotRecords =
+  [ (filled 3 "abcd", Just (filled 3 "abcd")),
+    (empty, Nothing),
+    (filled 9 "efgh", Just (filled 9 "efgh")),
+    (empty, Nothing),
+    (filled 0 "ijkl", Just (filled 0 "ijkl")),
+    (empty, Nothing)
+  ]
+  where
+    filled :: Word8 -> ByteString -> ByteString
+    filled stamp rest = BS.pack [stamp, 0, 0, 0] <> rest
+    empty = BS.replicate 8 0xff
+
+-- | 700 keys of 32 bytes, spread, so that the index has 2 bucket bits.
+txids :: [ByteString]
+txids = [BS.concat [bytesOf (mix (i * 4 + b)) | b <- [0 .. 3]] | i <- [1 .. 700]]
+
+-- | 300 keys of 8 bytes, as they are.
+plainKeys :: [ByteString]
+plainKeys = [bytesOf (mix (i + 100000)) | i <- [1 .. 300]]
+
+-- | A number mixed, as by SplitMix, so that keys spread over buckets.
+mix :: Word64 -> Word64
+mix n = let a = (n `xor` (n `shiftR` 30)) * 0xbf58476d1ce4e5b9; b = (a `xor` (a `shiftR` 27)) * 0x94d049bb133111eb in b `xor` (b `shiftR` 31)
+
+-- | The 8 bytes of a number, the most significant first.
+bytesOf :: Word64 -> ByteString
+bytesOf n = BS.pack [fromIntegral (n `shiftR` (8 * k)) | k <- [7, 6 .. 0]]
+
+payloadOf :: Int -> ByteString
+payloadOf i = BS.pack [fromIntegral (i `shiftR` 24), fromIntegral (i `shiftR` 16), fromIntegral (i `shiftR` 8), fromIntegral i]
+
+-- | 300 records of rising keys, some values past a block of 4,096 bytes.
+runRecords :: [(ByteString, ByteString)]
+runRecords = [(BS.pack [0, fromIntegral (i `div` 256), fromIntegral i], BS.replicate (if i `mod` 50 == 0 then 5000 else i `mod` 17 + 1) (fromIntegral i)) | i <- [2 .. 301 :: Int]]
+
+-- | The txids in two bucket files, under a folder of their own.
+txidInputs :: FilePath -> IO [FilePath]
+txidInputs temporary = do
+  createDirectory (temporary </> "in")
+  let records = [key <> payloadOf i | (i, key) <- zip [0 ..] txids]
+      (first, second) = splitAt 333 records
+  forM [("a", first), ("b", second)] $ \(name, part) -> do
+    BS.writeFile (temporary </> "in" </> name) (BS.concat part)
+    pure (temporary </> "in" </> name)
+
+writeArrays :: Builder -> IO ()
+writeArrays builder = do
+  BS.writeFile (pathOf builder "blocks") (BS.concat blockRecords)
+  BS.writeFile (pathOf builder "spenders") (BS.concat (map fst slotRecords))
+
+runAll :: Builder -> IO ()
+runAll builder = do
+  (put, end) <- addRun builder "addresses"
+  mapM_ (uncurry put) runRecords
+  end
+
+-- | Every table built: the txids in parts of 1,000 bytes, the plain
+-- index in memory.
+buildAll :: FilePath -> [FilePath] -> IO Builder
+buildAll folder inputs = do
+  Right builder <- create folder schema
+  writeArrays builder
+  addIndexWith 1000 builder "txids" inputs
+  plainInput <- pure (folder </> ".." </> "plain-input")
+  BS.writeFile plainInput (BS.concat [key <> BS.drop 2 (payloadOf i) | (i, key) <- zip [0 ..] plainKeys])
+  addIndex builder "plain" [plainInput]
+  runAll builder
+  pure builder
+
+-- | Whether each key finds its payload, the number of the key, among its
+-- candidates in an index of the folder.
+lookups :: FilePath -> IndexEntry -> KeyCut -> [ByteString] -> IO [Bool]
+lookups folder entry cut keys = do
+  let layout = HashLayout {bucketBits = entry.bucketBits, payloadSize = entry.payload, cut}
+  Right directory <- loadDirectory layout <$> BS.readFile (folder </> fileNameText entry.directory)
+  file <- bytesFile <$> BS.readFile (folder </> fileNameText entry.file)
+  forM (zip [0 ..] keys) $ \(i, key) -> do
+    Right found <- candidates HashIndex {directory, file} key
+    pure (BS.drop (4 - entry.payload) (payloadOf i) `elem` found)
+
+-- | The value of a key in a run, from the one block that its table
+-- gives, as the handle reads it.
+valueIn :: FirstKeys -> ByteString -> ByteString -> Either String (Maybe ByteString)
+valueIn table bytes key = case blockOf table key of
+  Nothing -> Right Nothing
+  Just block -> walk (BS.take block.size (BS.drop block.offset bytes)) 0
+  where
+    walk part at
+      | at >= BS.length part = Right Nothing
+      | otherwise = do
+          (other, value, size) <- runRecordAt 3 part at
+          if other == key then Right (Just value) else walk part (at + size)

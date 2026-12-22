@@ -14,11 +14,13 @@ import Data.ByteString.Lazy qualified as BL
 import Data.Either (isLeft)
 import Data.List (nub, sort)
 import Data.Text (Text)
+import Sediment.Folder (withFolder)
 import Sediment.Hex (hex)
 import Sediment.Run
+import System.FilePath ((</>))
 import Test.Hspec
-import Test.Hspec.QuickCheck (prop)
-import Test.QuickCheck (Gen, chooseInt, conjoin, counterexample, forAll, frequency, listOf1, (===))
+import Test.Hspec.QuickCheck (modifyMaxSuccess, prop)
+import Test.QuickCheck (Gen, chooseInt, conjoin, counterexample, forAll, frequency, ioProperty, listOf1, (===))
 
 spec :: Spec
 spec = do
@@ -176,6 +178,19 @@ spec = do
       collect (sortedStream 1 (reverse threeRecords)) `shouldSatisfy` isLeft
     it "refuses a record that is shorter than a key" $
       collect (sortedStream 4 ["abc"]) `shouldSatisfy` isLeft
+
+  describe "writeStream" $ do
+    modifyMaxSuccess (const 10) $
+      prop "writes the bytes and gives the table that collect gives" $
+        forAll recordSizes $ \records -> ioProperty . withFolder $ \folder -> do
+          let stream = sortedStream 4 (map sized4 [(key, max 6 size) | (key, size) <- records])
+          written <- writeStream (folder </> "run") 4 stream
+          bytes <- BS.readFile (folder </> "run")
+          pure (fmap (\keys -> (bytes, storedKeys keys)) written === fmap (fmap storedKeys) (collect stream))
+    it "writes no record after one out of order, and gives the reason" $ withFolder $ \folder -> do
+      written <- writeStream (folder </> "run") 1 (sortedStream 1 [hex "02aa", hex "01bb", hex "03cc"])
+      written `shouldSatisfy` isLeft
+      BS.readFile (folder </> "run") `shouldReturn` hex "02aa"
 
   describe "mergeFixed" $ do
     it "puts the records of both runs in the order of their bytes" $

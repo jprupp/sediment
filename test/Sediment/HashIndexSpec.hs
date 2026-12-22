@@ -9,6 +9,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Either (isLeft)
 import Data.List (nub, sort)
+import Data.Vector.Unboxed qualified as VU
 import Sediment.File (bytesFile)
 import Sediment.HashIndex
 import Sediment.Hex (hex)
@@ -38,6 +39,24 @@ spec = do
       buildIndex (HashLayout 2 4 AsIs) (BS.replicate 13 0) `shouldSatisfy` isLeft
     it "refuses more than 32 bucket bits" $
       buildIndex (HashLayout 33 4 AsIs) BS.empty `shouldSatisfy` isLeft
+  describe "buildPart" $ do
+    prop "builds, part by part over any ranges of buckets, the index that buildIndex builds" $ \(Keys keys) bits (cuts :: [Int]) -> do
+      let layout = HashLayout {bucketBits = bits `mod` 8, payloadSize = 1, cut = AsIs}
+          buckets = 2 ^ layout.bucketBits :: Int
+          ends = sort (nub ([0, buckets] <> [c `mod` (buckets + 1) | c <- cuts]))
+          bucketOf record = fromIntegral (BS.index record 0) * buckets `div` 256
+      Right records <- pure (mapM (\key -> recordOf layout key "p") keys)
+      let parts = [buildPart layout from to (BS.concat [r | r <- records, bucketOf r >= from, bucketOf r < to]) | (from, to) <- zip ends (drop 1 ends)]
+      Right built <- pure (sequence parts)
+      Right directory <- pure (directoryOf layout (VU.concat (map snd built)))
+      fmap (\(index, whole) -> (index, directoryBytes whole)) (buildIndex layout (BS.concat records))
+        `shouldBe` Right (BS.concat (map fst built), directoryBytes directory)
+    it "refuses a record of a bucket outside its range" $
+      -- 1 bucket bit: a key 80.. is of bucket 1
+      buildPart (HashLayout 1 0 AsIs) 0 1 (hex "8000000000000000") `shouldSatisfy` isLeft
+    it "refuses counts that are not one for each bucket" $
+      directoryOf (HashLayout 2 0 AsIs) (VU.fromList [1, 2, 3]) `shouldSatisfy` isLeft
+
   describe "candidates" $ do
     prop "finds the payload of every key among its candidates" $ \(Keys keys) bits -> do
       let layout = HashLayout {bucketBits = bits `mod` 12, payloadSize = 4, cut = AsIs}
