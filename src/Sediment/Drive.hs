@@ -64,6 +64,7 @@ module Sediment.Drive
     syncTogether,
     removeIfThere,
     removeDurably,
+    ReadFailure (..),
     readDecoded,
     sizesDiffer,
 
@@ -198,17 +199,27 @@ removeIfThere path = doesFileExist path >>= \there -> when there (removeFile pat
 removeDurably :: FilePath -> IO ()
 removeDurably path = doesFileExist path >>= \there -> when there (removeFile path >> syncFolder (takeDirectory path))
 
+-- | Why a file could not be read as a value.
+data ReadFailure
+  = -- | The file is not there.
+    Missing
+  | -- | The file is there, and the decoder refuses its bytes, with its
+    -- reason: for a marker, one of another version of the program, or a
+    -- damaged one.
+    Undecodable String
+  deriving (Eq, Show)
+
 -- | What a decoder gives for the bytes of a file, such as the marker
--- of a step: 'Nothing' when the file is not there. Any other failure to
--- read the file is thrown, and so is a decoder that refuses the bytes
--- (a marker of another version of the program, or a damaged one), as an
--- error that names the file and the reason.
-readDecoded :: (ByteString -> Either String a) -> FilePath -> IO (Maybe a)
+-- of a step: 'Missing' when the file is not there, 'Undecodable' with
+-- the decoder's reason when the decoder refuses the bytes. Any other
+-- failure to read the file is thrown. The caller decides what each
+-- failure means.
+readDecoded :: (ByteString -> Either String a) -> FilePath -> IO (Either ReadFailure a)
 readDecoded decoder path =
   try (BS.readFile path) >>= \case
-    Left failure | isDoesNotExistError failure -> pure Nothing
+    Left failure | isDoesNotExistError failure -> pure (Left Missing)
     Left failure -> throwIO (failure :: IOException)
-    Right bytes -> either (\why -> ioError (userError (path <> " does not decode: " <> why))) (pure . Just) (decoder bytes)
+    Right bytes -> pure (either (Left . Undecodable) Right (decoder bytes))
 
 -- | The first file of a list that is not there with exactly its count
 -- of bytes, with what is wrong, or 'Nothing' when each one is: for a

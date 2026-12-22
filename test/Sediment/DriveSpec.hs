@@ -10,7 +10,6 @@ import Control.Exception (bracket, try)
 import Data.ByteString qualified as BS
 import Data.ByteString.Unsafe (unsafeUseAsCStringLen)
 import Data.Either (isLeft)
-import Data.List (isInfixOf)
 import Data.Word (Word8)
 import Foreign.Marshal.Alloc (free)
 import Foreign.Marshal.Array (allocaArray, peekArray)
@@ -63,20 +62,20 @@ spec = do
     it "gives what the decoder gives for the bytes of the file" $
       withFolder $ \out -> do
         BS.writeFile (out </> "marker") "abc"
-        readDecoded (Right . BS.length) (out </> "marker") `shouldReturn` Just 3
-    it "throws, naming the file, for a file that the decoder refuses" $
+        readDecoded (Right . BS.length) (out </> "marker") `shouldReturn` Right 3
+    it "gives the reason of a decoder that refuses the file" $
       withFolder $ \out -> do
         BS.writeFile (out </> "marker") "abc"
-        failed <- try @IOError (readDecoded (const (Left "not a marker") :: BS.ByteString -> Either String Int) (out </> "marker"))
-        failed `shouldSatisfy` either (\e -> "marker does not decode: not a marker" `isInfixOf` show e) (const False)
+        readDecoded (const (Left "not a marker") :: BS.ByteString -> Either String Int) (out </> "marker")
+          `shouldReturn` Left (Undecodable "not a marker")
     it "throws a read error that is not a missing file" $
       withFolder $ \out -> do
         createDirectory (out </> "marker")
         failed <- try @IOError (readDecoded (Right . BS.length) (out </> "marker"))
         failed `shouldSatisfy` either (not . isDoesNotExistError) (const False)
-    it "gives nothing for a file that is not there" $
+    it "gives Missing for a file that is not there" $
       withFolder $ \out ->
-        readDecoded (Right . BS.length) (out </> "marker") `shouldReturn` Nothing
+        readDecoded (Right . BS.length) (out </> "marker") `shouldReturn` Left Missing
 
   describe "removeIfThere" $ do
     it "removes a file" $
