@@ -52,7 +52,9 @@ library
       Sediment.Manifest.Typed
       Sediment.Packed
       Sediment.Parallel
+      Sediment.Recent
       Sediment.Run
+      Sediment.Schema
       Sediment.Seeded
       Sediment.Slots
       Sediment.Sort
@@ -101,6 +103,7 @@ test-suite spec
       Sediment.ManifestSpec
       Sediment.OpenedFiles
       Sediment.ParallelSpec
+      Sediment.RecentSpec
       Sediment.RunSpec
       Sediment.SeededSpec
       Sediment.SlotsSpec
@@ -116,6 +119,7 @@ test-suite spec
     , async
     , base >=4.18 && <5
     , bytestring >=0.11.2 && <0.13
+    , containers
     , directory
     , filepath
     , hspec >=2.7 && <2.12

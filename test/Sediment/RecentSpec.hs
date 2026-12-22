@@ -1,0 +1,544 @@
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE OverloadedRecordDot #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE NoFieldSelectors #-}
+
+-- | The recent layer against a model: for each step, its records as
+-- plain lists and maps. Any sequence of push, rollback and take-oldest
+-- gives the same reads from both.
+module Sediment.RecentSpec (spec) where
+
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as BC
+import Data.Either (isLeft)
+import Data.List qualified as List
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
+import Data.Maybe (isNothing)
+import Data.Word (Word32, Word64, Word8)
+import Sediment.Recent (Floor (..), PushFailure (..), Recent, RollbackFailure (..), SlotRead (..), Taken)
+import Sediment.Recent qualified as Recent
+import Sediment.Schema
+import Test.Hspec
+import Test.Hspec.QuickCheck (modifyMaxSuccess, prop)
+import Test.QuickCheck
+
+spec :: Spec
+spec = do
+  describe "the layer against a model" $
+    modifyMaxSuccess (const 10) $
+      prop "gives the reads of the model after any push, rollback and take-oldest" $
+        forAll (choose (150, 250) >>= \n -> vectorOf n genOp) $ \ops ->
+          either (\why -> counterexample why False) (const (property True)) (runOps (layer startFloor) (Model {below = startFloor, above = []}) (zip [1 :: Int ..] ops))
+  describe "segments" $ do
+    it "merges the two newest of equal size" $
+      map Recent.segmentSizes (scanSteps (layer startFloor) (map plainStep [10 .. 17]))
+        `shouldBe` [[1], [2], [2, 1], [4], [4, 1], [4, 2], [4, 2, 1], [8]]
+    it "merges an odd newest segment that a rollback left" $ do
+      let seven = pushAll (layer startFloor) (map plainStep [10 .. 16])
+      Recent.segmentSizes seven `shouldBe` [4, 2, 1]
+      back <- expectRight (Recent.rollback (StepId 13 (hashOf 0 13)) seven)
+      Recent.segmentSizes back `shouldBe` [4]
+      back2 <- expectRight (Recent.rollback (StepId 12 (hashOf 0 12)) seven)
+      Recent.segmentSizes back2 `shouldBe` [3]
+      Recent.segmentSizes (pushAll back2 (map plainStep [13 .. 15])) `shouldBe` [3, 2, 1]
+      Recent.segmentSizes (pushAll back2 (map plainStep [13 .. 16])) `shouldBe` [7]
+  describe "push" $ do
+    it "refuses a step that is not the next height" $
+      Recent.push (plainStep 11) (layer startFloor) `shouldBe'` Left (NotNext 10 (StepId 11 (hashOf 0 11)))
+    it "starts at height 0 on a floor with no step" $ do
+      let bare = layer startFloor {step = Nothing}
+      Recent.push (plainStep 0) bare `shouldSatisfy'` either (const False) (const True)
+      Recent.push (plainStep 10) bare `shouldBe'` Left (NotNext 0 (StepId 10 (hashOf 0 10)))
+    it "refuses a step that does not fit the schema" $ do
+      let base = plainStep 10
+          malformed step = case Recent.push step (layer startFloor) of
+            Left (Malformed _) -> True
+            _ -> False
+      base {appended = [("blk", "ab")]} `shouldSatisfy` malformed
+      base {appended = [("nope", "abc")]} `shouldSatisfy` malformed
+      base {fills = [("sp", [(5, "abc")])]} `shouldSatisfy` malformed
+      base {fills = [("sp", [(0, "ab")])]} `shouldSatisfy` malformed
+      base {entries = [("ids", [("abc", "p")])]} `shouldSatisfy` malformed
+      base {records = [("last", [("a", "v")])]} `shouldSatisfy` malformed
+    it "fills a slot that the same step grows" $ do
+      grown <- expectRight (Recent.push (plainStep 10) {grown = [("sp", 2)], fills = [("sp", [(6, "xyz")])]} (layer startFloor))
+      Recent.slot grown "sp" 6 `shouldBe` Filled "xyz"
+      Recent.slot grown "sp" 5 `shouldBe` Unfilled
+      Recent.slot grown "sp" 4 `shouldBe` InFiles
+      Recent.slot grown "sp" 7 `shouldBe` Beyond
+  describe "rollback" $ do
+    it "to the floor drops every step" $ do
+      let three = pushAll (layer startFloor) (map plainStep [10 .. 12])
+      back <- expectRight (Recent.rollback (StepId 9 (hashOf 0 9)) three)
+      Recent.held back `shouldBe` 0
+      Recent.top back `shouldBe` Just (StepId 9 (hashOf 0 9))
+      Recent.arrayCount back "blk" `shouldBe` 4
+    it "below the floor is too deep" $ do
+      let three = pushAll (layer startFloor) (map plainStep [10 .. 12])
+      Recent.rollback (StepId 8 (hashOf 0 8)) three `shouldBe'` Left (TooDeep (StepId 9 (hashOf 0 9)) (StepId 8 (hashOf 0 8)))
+    it "refuses a step of another hash, or above the newest" $ do
+      let three = pushAll (layer startFloor) (map plainStep [10 .. 12])
+      Recent.rollback (StepId 11 (hashOf 1 11)) three `shouldSatisfy'` isLeft
+      Recent.rollback (StepId 9 (hashOf 1 9)) three `shouldSatisfy'` isLeft
+      Recent.rollback (StepId 13 (hashOf 0 13)) three `shouldSatisfy'` isLeft
+  describe "takeOldest" $ do
+    it "takes all the steps, and the next push follows them" $ do
+      let five = pushAll (layer startFloor) (map recordStep [10 .. 14])
+      (taken, rest) <- expectRight (maybe (Left ("nothing taken" :: String)) Right (Recent.takeOldest 5 five))
+      Recent.held rest `shouldBe` 0
+      taken.steps `shouldBe` map (\h -> StepId h (hashOf 0 h)) [10 .. 14]
+      taken.to.step `shouldBe` Just (StepId 14 (hashOf 0 14))
+      Map.lookup "blk" taken.to.counts `shouldBe` Just 9
+      Recent.floorOf rest `shouldBe` taken.to
+      Recent.arrayCount rest "blk" `shouldBe` 9
+      Recent.push (plainStep 15) rest `shouldSatisfy'` either (const False) (const True)
+    it "takes nothing below 1 or above the steps held" $ do
+      let two = pushAll (layer startFloor) (map plainStep [10, 11])
+      isNothing (Recent.takeOldest 0 two) `shouldBe` True
+      isNothing (Recent.takeOldest 3 two) `shouldBe` True
+  describe "a key deleted, then added again" $
+    it "reads the deletion, then the new value, and a fold keeps the deletion" $ do
+      let put h value = (plainStep h) {records = [("last", [(keyA, value)])]}
+          layered = pushAll (layer startFloor) [put 10 "x", put 11 "", put 12 "y"]
+      Recent.find layered "last" keyA `shouldBe` Just "y"
+      Recent.range layered "last" "" `shouldBe` [(keyA, "y")]
+      back <- expectRight (Recent.rollback (StepId 11 (hashOf 0 11)) layered)
+      Recent.find back "last" keyA `shouldBe` Just ""
+      Recent.range back "last" "" `shouldBe` [(keyA, "")]
+      case Recent.takeOldest 2 layered of
+        Nothing -> expectationFailure "nothing taken"
+        Just (taken, rest) -> do
+          Map.lookup "last" taken.records `shouldBe` Just [(keyA, "")]
+          Recent.find rest "last" keyA `shouldBe` Just "y"
+  describe "empty" $
+    it "refuses a floor that lacks a table of the schema" $
+      isLeft (Recent.empty schema startFloor {counts = Map.fromList [("blk", 4)]}) `shouldBe` True
+  where
+    keyA = BS.pack [0, 1]
+
+-- | 'shouldBe' for values with no 'Show' on the right.
+shouldBe' :: (Eq a, Show a) => Either a Recent -> Either a () -> Expectation
+shouldBe' got wanted = fmap (const ()) got `shouldBe` wanted
+
+shouldSatisfy' :: (Show a) => Either a Recent -> (Either a () -> Bool) -> Expectation
+shouldSatisfy' got test = fmap (const ()) got `shouldSatisfy` test
+
+expectRight :: (Show a) => Either a b -> IO b
+expectRight = either (\why -> expectationFailure (show why) >> error "unreachable") pure
+
+-- * The schema
+
+schema :: Schema
+schema =
+  Schema
+    { arrays = [ArraySpec {name = "blk", recordSize = 3}, ArraySpec {name = "tx", recordSize = 2}],
+      slots = [SlotSpec {name = "sp", recordSize = 3, stampSize = 1}],
+      indexes = [IndexSpec {name = "ids", keySize = 2, fingerprint = 1, payload = 1, seeded = False}],
+      runs =
+        [ RunSpec {name = "last", keySize = 2, combine = \_ _ newer -> newer},
+          RunSpec {name = "acts", keySize = 2, combine = acts}
+        ]
+    }
+
+-- | A value is an action on a string: empty deletes it, @S@ sets it,
+-- @A@ appends to it. The newer action after the older one is an action
+-- again, and the composition of actions is associative and not
+-- commutative, so the order of the records counts.
+acts :: ByteString -> ByteString -> ByteString -> ByteString
+acts _ older newer = case BC.uncons newer of
+  Just ('A', more) -> case BC.uncons older of
+    Just (kind, was) -> BC.cons kind (was <> more)
+    Nothing -> BC.cons 'S' more
+  _ -> newer
+
+combineOf :: Name -> ByteString -> ByteString -> ByteString -> ByteString
+combineOf "acts" = acts
+combineOf _ = \_ _ newer -> newer
+
+arraySize :: Name -> Int
+arraySize "blk" = 3
+arraySize _ = 2
+
+startFloor :: Floor
+startFloor =
+  Floor
+    { step = Just (StepId 9 (hashOf 0 9)),
+      counts = Map.fromList [("blk", 4), ("tx", 6)],
+      slotCounts = Map.fromList [("sp", 5)],
+      bounds = Map.fromList [("sp", 7)]
+    }
+
+layer :: Floor -> Recent
+layer = either error id . Recent.empty schema
+
+hashOf :: Word8 -> Word32 -> ByteString
+hashOf branch height = BS.pack [branch, fromIntegral height, fromIntegral (height `div` 256)]
+
+plainStep :: Word32 -> Step
+plainStep height =
+  Step
+    { id = StepId height (hashOf 0 height),
+      appended = [],
+      grown = [],
+      fills = [],
+      bounds = [],
+      entries = [],
+      records = [],
+      tags = []
+    }
+
+recordStep :: Word32 -> Step
+recordStep height = (plainStep height) {appended = [("blk", "abc")], records = [("acts", [(BS.pack [1, 1], "A" <> BC.pack (show height))])]}
+
+pushAll :: Recent -> [Step] -> Recent
+pushAll = List.foldl' (\recent step -> either (error . show) id (Recent.push step recent))
+
+scanSteps :: Recent -> [Step] -> [Recent]
+scanSteps recent steps = drop 1 (scanl (\r step -> either (error . show) id (Recent.push step r)) recent steps)
+
+-- * The model
+
+-- | The floor, and the steps above it, oldest first.
+data Model = Model
+  { below :: Floor,
+    above :: [Step]
+  }
+
+modelTop :: Model -> Maybe StepId
+modelTop model = case reverse model.above of
+  newest : _ -> Just newest.id
+  [] -> model.below.step
+
+itemsOf :: Name -> [(Name, [a])] -> [a]
+itemsOf name pairs = concat [items | (other, items) <- pairs, other == name]
+
+arrayBytes :: Model -> Name -> ByteString
+arrayBytes model name = BS.concat [bytes | step <- model.above, (other, bytes) <- step.appended, other == name]
+
+floorCount :: Model -> Name -> Word64
+floorCount model name = Map.findWithDefault (error "no such array") name model.below.counts
+
+modelArrayCount :: Model -> Name -> Word64
+modelArrayCount model name = floorCount model name + fromIntegral (BS.length (arrayBytes model name) `div` arraySize name)
+
+modelElements :: Model -> Name -> Word64 -> Int -> ByteString
+modelElements model name from count
+  | low >= high = BS.empty
+  | otherwise = BS.take (fromIntegral (high - low) * size) (BS.drop (fromIntegral (low - floorCount model name) * size) (arrayBytes model name))
+  where
+    size = arraySize name
+    low = max from (floorCount model name)
+    high = min (from + fromIntegral (max 0 count)) (modelArrayCount model name)
+
+modelSlotCount :: Model -> Name -> Word64
+modelSlotCount model name = Map.findWithDefault (error "no such slots") name model.below.slotCounts + sum [n | step <- model.above, (other, n) <- step.grown, other == name]
+
+modelBound :: Model -> Name -> Word64
+modelBound model name = case reverse [bound | step <- model.above, (other, bound) <- step.bounds, other == name] of
+  bound : _ -> bound
+  [] -> Map.findWithDefault (error "no such slots") name model.below.bounds
+
+modelSlot :: Model -> Name -> Word64 -> SlotRead
+modelSlot model name n
+  | n >= modelSlotCount model name = Beyond
+  | otherwise = case reverse [bytes | step <- model.above, (slot, bytes) <- itemsOf name step.fills, slot == n] of
+      bytes : _ -> Filled bytes
+      []
+        | n < Map.findWithDefault (error "no such slots") name model.below.slotCounts -> InFiles
+        | otherwise -> Unfilled
+
+modelCandidates :: Model -> Name -> ByteString -> [ByteString]
+modelCandidates model name key = [payload | step <- model.above, (other, payload) <- itemsOf name step.entries, other == key]
+
+-- | The records of a run in one step, as a map: those of one key
+-- combined in their order.
+stepMap :: Name -> Step -> Map ByteString ByteString
+stepMap name step = Map.fromListWithKey (\key newer older -> combineOf name key older newer) (itemsOf name step.records)
+
+modelFind :: Model -> Name -> ByteString -> Maybe ByteString
+modelFind model name key = case [value | step <- model.above, Just value <- [Map.lookup key (stepMap name step)]] of
+  [] -> Nothing
+  value : values -> Just (List.foldl' (combineOf name key) value values)
+
+modelRange :: Model -> Name -> ByteString -> [(ByteString, ByteString)]
+modelRange model name from =
+  [ (key, value)
+  | key <- Map.keys (Map.filterWithKey (\key _ -> key >= from) (Map.unions (map (stepMap name) model.above))),
+    Just value <- [modelFind model name key]
+  ]
+
+modelTag :: Model -> ByteString -> Maybe ByteString
+modelTag model key = case reverse [value | step <- model.above, (other, value) <- step.tags, other == key] of
+  value : _ -> Just value
+  [] -> Nothing
+
+modelTake :: Int -> Model -> Maybe (Taken, Model)
+modelTake count model
+  | count < 1 || count > length model.above = Nothing
+  | otherwise = Just (taken, Model {below = taken.to, above = drop count model.above})
+  where
+    front = Model {below = model.below, above = take count model.above}
+    taken =
+      Recent.Taken
+        { Recent.from = model.below,
+          Recent.to =
+            Floor
+              { step = modelTop front,
+                counts = Map.fromList [(name, modelArrayCount front name) | name <- ["blk", "tx"]],
+                slotCounts = Map.fromList [("sp", modelSlotCount front "sp")],
+                bounds = Map.fromList [("sp", modelBound front "sp")]
+              },
+          Recent.steps = map (\step -> step.id) front.above,
+          Recent.appended = Map.fromList [(name, arrayBytes front name) | name <- ["blk", "tx"]],
+          Recent.fills = Map.fromList [("sp", [(n, bytes) | n <- [0 .. modelSlotCount front "sp" - 1], Filled bytes <- [modelSlot front "sp" n]])],
+          Recent.entries = Map.fromList [("ids", List.sortOn fst (concat [itemsOf "ids" step.entries | step <- front.above]))],
+          Recent.records = Map.fromList [(name, modelRange front name "") | name <- ["acts", "last"]],
+          Recent.tags = Map.fromList [(key, value) | key <- tagKeys, Just value <- [modelTag front key]]
+        }
+
+-- * Reads of both
+
+data Reads = Reads
+  { top :: Maybe StepId,
+    held :: Int,
+    stepIds :: [StepId],
+    floor :: Floor,
+    arrayCount :: Name -> Word64,
+    elements :: Name -> Word64 -> Int -> ByteString,
+    slotCount :: Name -> Word64,
+    slotBound :: Name -> Word64,
+    slot :: Name -> Word64 -> SlotRead,
+    candidates :: Name -> ByteString -> [ByteString],
+    find :: Name -> ByteString -> Maybe ByteString,
+    range :: Name -> ByteString -> [(ByteString, ByteString)],
+    tag :: ByteString -> Maybe ByteString
+  }
+
+layerReads :: Recent -> Reads
+layerReads recent =
+  Reads
+    { top = Recent.top recent,
+      held = Recent.held recent,
+      stepIds = Recent.stepIds recent,
+      floor = Recent.floorOf recent,
+      arrayCount = Recent.arrayCount recent,
+      elements = Recent.elements recent,
+      slotCount = Recent.slotCount recent,
+      slotBound = Recent.slotBound recent,
+      slot = Recent.slot recent,
+      candidates = Recent.candidates recent,
+      find = Recent.find recent,
+      range = Recent.range recent,
+      tag = Recent.tag recent
+    }
+
+modelReads :: Model -> Reads
+modelReads model =
+  Reads
+    { top = modelTop model,
+      held = length model.above,
+      stepIds = map (\step -> step.id) model.above,
+      floor = model.below,
+      arrayCount = modelArrayCount model,
+      elements = modelElements model,
+      slotCount = modelSlotCount model,
+      slotBound = modelBound model,
+      slot = modelSlot model,
+      candidates = modelCandidates model,
+      find = modelFind model,
+      range = modelRange model,
+      tag = modelTag model
+    }
+
+-- | Every read, named, as text.
+observe :: Reads -> [(String, String)]
+observe r =
+  [("top", show r.top), ("held", show r.held), ("steps", show r.stepIds), ("floor", show r.floor)]
+    <> concat
+      [ ("count " <> show name, show (r.arrayCount name))
+          : [ ("elements " <> show (name, from, count), show (r.elements name from count))
+            | from <- edges (r.floor.counts Map.! name) (r.arrayCount name),
+              count <- [0, 1, 3, 1000]
+            ]
+      | name <- ["blk", "tx"]
+      ]
+    <> [("slots", show (r.slotCount "sp")), ("bound", show (r.slotBound "sp"))]
+    <> [("slot " <> show n, show (r.slot "sp" n)) | n <- [0 .. r.slotCount "sp" + 1]]
+    <> [("candidates " <> show key, show (r.candidates "ids" key)) | key <- runKeys]
+    <> [("find " <> show (name, key), show (r.find name key)) | name <- ["acts", "last"], key <- runKeys]
+    <> [("range " <> show (name, key), show (r.range name key)) | name <- ["acts", "last"], key <- startKeys]
+    <> [("tag " <> show key, show (r.tag key)) | key <- tagKeys]
+
+-- | Numbers around the floor's count and the end, and a few between.
+edges :: Word64 -> Word64 -> [Word64]
+edges floorAt end = List.nub ([0, 1] <> near floorAt <> near end <> [floorAt, floorAt + 7 .. end])
+  where
+    near n = [n - 1 | n > 0] <> [n, n + 1]
+
+runKeys :: [ByteString]
+runKeys = [BS.pack [a, b] | a <- [0 .. 2], b <- [0 .. 2]]
+
+startKeys :: [ByteString]
+startKeys = ["", BS.pack [1], BS.pack [255, 255]] <> runKeys
+
+tagKeys :: [ByteString]
+tagKeys = ["a", "b", "c"]
+
+-- * Sequences of changes
+
+-- | What a step holds, before the model gives it its height and the
+-- slots it may fill.
+data Seed = Seed
+  { branch :: Word8,
+    blk :: [[Word8]],
+    tx :: [[Word8]],
+    grow :: Word64,
+    fillRaw :: [(Word64, Word8)],
+    bound :: Maybe Word64,
+    entryRaw :: [(Int, Word8)],
+    lasts :: [(Int, Maybe Word8)],
+    acted :: [(Int, Int, Word8)],
+    tagRaw :: [(Int, Word8)]
+  }
+  deriving (Show)
+
+data Op
+  = Push Seed
+  | -- | a push at a height off the next by so much
+    BadPush Int Seed
+  | -- | a rollback so many steps below the newest; with another hash
+    Rollback Int Bool
+  | -- | take-oldest of the number modulo the steps held, plus 2
+    Take Int
+  deriving (Show)
+
+genSeed :: Gen Seed
+genSeed = do
+  branch <- choose (0, 3)
+  blk <- short (vectorOf 3 arbitrary)
+  tx <- short (vectorOf 2 arbitrary)
+  grow <- choose (0, 3)
+  fillRaw <- short ((,) <$> arbitrary <*> arbitrary)
+  bound <- oneof [pure Nothing, Just <$> choose (0, 1000)]
+  entryRaw <- short ((,) <$> arbitrary <*> arbitrary)
+  lasts <- short ((,) <$> arbitrary <*> frequency [(1, pure Nothing), (3, Just <$> arbitrary)])
+  acted <- short ((,,) <$> arbitrary <*> choose (0, 2) <*> arbitrary)
+  tagRaw <- short ((,) <$> arbitrary <*> arbitrary)
+  pure Seed {branch, blk, tx, grow, fillRaw, bound, entryRaw, lasts, acted, tagRaw}
+  where
+    short gen = choose (0, 3) >>= \n -> vectorOf n gen
+
+genOp :: Gen Op
+genOp =
+  frequency
+    [ (70, Push <$> genSeed),
+      (3, BadPush <$> elements [-1, 1, 2] <*> genSeed),
+      (14, Rollback <$> frequency [(6, choose (0, 4)), (1, choose (5, 30))] <*> frequency [(6, pure False), (1, pure True)]),
+      (4, Take <$> choose (0, 100))
+    ]
+
+-- | The step of a seed at a height, on a model.
+stepOf :: Model -> Word32 -> Seed -> Step
+stepOf model height seed =
+  Step
+    { id = StepId height (hashOf seed.branch height),
+      appended = case map BS.pack seed.blk of
+        first : rest -> [("blk", first), ("tx", BS.concat (map BS.pack seed.tx)), ("blk", BS.concat rest)]
+        [] -> [("tx", BS.concat (map BS.pack seed.tx))],
+      grown = [("sp", seed.grow)],
+      fills =
+        [ ( "sp",
+            [ (raw `mod` slots, BS.pack [value, value, 1])
+            | slots > 0,
+              (raw, value) <- seed.fillRaw
+            ]
+          )
+        ],
+      bounds = [("sp", b) | Just b <- [seed.bound]],
+      entries = [("ids", [(keyOf i, BS.singleton p) | (i, p) <- seed.entryRaw])],
+      records =
+        [ ("last", [(keyOf i, maybe "" BS.singleton value) | (i, value) <- seed.lasts]),
+          ("acts", [(keyOf i, action kind byte) | (i, kind, byte) <- seed.acted])
+        ],
+      tags = [(tagKeys !! (i `mod` length tagKeys), BS.singleton v) | (i, v) <- seed.tagRaw]
+    }
+  where
+    slots = modelSlotCount model "sp" + seed.grow
+    keyOf i = runKeys !! (i `mod` length runKeys)
+    action :: Int -> Word8 -> ByteString
+    action 0 _ = ""
+    action 1 byte = BC.cons 'S' (BS.singleton byte)
+    action _ byte = BC.cons 'A' (BS.singleton byte)
+
+nextHeight :: Model -> Word32
+nextHeight model = maybe 0 (\newest -> newest.height + 1) (modelTop model)
+
+-- | The model's rollback.
+modelRollback :: StepId -> Model -> Either RollbackFailure Model
+modelRollback target model = case [step.id | step <- model.above, step.id.height == target.height] of
+  stepId : _
+    | stepId == target -> Right Model {below = model.below, above = filter (\step -> step.id.height <= target.height) model.above}
+    | otherwise -> Left (NotHeld target)
+  [] -> case model.below.step of
+    Just settled
+      | settled == target -> Right Model {below = model.below, above = []}
+      | target.height < settled.height -> Left (TooDeep settled target)
+    _ -> Left (NotHeld target)
+
+-- | The hash of the model at a height: of its steps, its floor, or none.
+hashAt :: Model -> Word32 -> ByteString
+hashAt model height = case [step.id.hash | step <- model.above, step.id.height == height] <> [settled.hash | Just settled <- [model.below.step], settled.height == height] of
+  hash : _ -> hash
+  [] -> hashOf 0 height
+
+-- | Runs the changes on both, and compares each result and every read
+-- after it: the first difference.
+runOps :: Recent -> Model -> [(Int, Op)] -> Either String ()
+runOps _ _ [] = Right ()
+runOps recent model ((number, op) : ops) = do
+  (recent', model') <- case op of
+    Push seed -> do
+      let step = stepOf model (nextHeight model) seed
+      case Recent.push step recent of
+        Right pushed -> pure (pushed, Model {below = model.below, above = model.above <> [step]})
+        Left why -> failure ("a push was refused: " <> show why)
+    BadPush off seed -> do
+      let height = fromIntegral (fromIntegral (nextHeight model) + off :: Int)
+          step = stepOf model height seed
+      case Recent.push step recent of
+        Left (NotNext expected _) | expected == nextHeight model -> pure (recent, model)
+        other -> failure ("a push off the next height gave " <> show (fmap (const ()) other))
+    Rollback depth other -> case modelTop model of
+      Nothing -> pure (recent, model)
+      Just newest
+        | fromIntegral newest.height < depth -> pure (recent, model)
+        | otherwise -> do
+            let height = newest.height - fromIntegral depth
+                target = StepId height (if other then hashOf 255 height else hashAt model height)
+            case (Recent.rollback target recent, modelRollback target model) of
+              (Right back, Right modelBack) -> pure (back, modelBack)
+              (Left why, Left wanted) | why == wanted -> pure (recent, model)
+              (got, wanted) -> failure ("rollback to " <> show target <> " gave " <> show (fmap (const ()) got) <> " and the model " <> show (fmap (const ()) wanted))
+    Take raw -> do
+      let count = raw `mod` (length model.above + 2)
+      case (Recent.takeOldest count recent, modelTake count model) of
+        (Just (taken, rest), Just (wanted, modelRest))
+          | taken == wanted -> pure (rest, modelRest)
+          | otherwise -> failure ("take-oldest " <> show count <> " gave " <> show taken <> " and the model " <> show wanted)
+        (Nothing, Nothing) -> pure (recent, model)
+        (got, wanted) -> failure ("take-oldest " <> show count <> " gave " <> show (fmap fst got) <> " and the model " <> show (fmap fst wanted))
+  let sizes = Recent.segmentSizes recent'
+      bound = 2 + log2 (Recent.held recent')
+  if sum sizes /= Recent.held recent' || length sizes > bound
+    then failure ("segments " <> show sizes <> " for " <> show (Recent.held recent') <> " steps")
+    else pure ()
+  case [(what, got, wanted) | ((what, got), (_, wanted)) <- zip (observe (layerReads recent')) (observe (modelReads model')), got /= wanted] of
+    [] -> runOps recent' model' ops
+    (what, got, wanted) : _ -> failure (what <> ": the layer gives " <> got <> " and the model " <> wanted)
+  where
+    failure :: String -> Either String a
+    failure why = Left ("after change " <> show number <> " (" <> take 300 (show op) <> "): " <> why)
+    log2 :: Int -> Int
+    log2 n = length (takeWhile (<= n) (iterate (* 2) 1)) - 1

@@ -31,3 +31,11 @@ and this project adheres to the
   of the format (generation, seed, keep, step, arrays, slots with stamp and
   bound, indexes and runs by tier, tags), written and read on the line codec of
   `Sediment.Manifest`, with a reason for each refusal.
+- `Sediment.Schema`: the tables of a folder (arrays, slots, indexes and runs
+  with their `combine`), and `Step`, what one block adds to them.
+- `Sediment.Recent`: the recent layer as an immutable value on the floor of the
+  files. Segments of consecutive steps, each table one byte string of records
+  sorted by key and step; the two newest merge when the newer covers at least
+  as many steps. `push` (the next height only), `rollback` (`TooDeep` below
+  the floor), `takeOldest` (what a fold writes, combined per key), and reads of
+  array records, slots, index candidates and run keys, combined older first.

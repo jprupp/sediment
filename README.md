@@ -19,7 +19,9 @@ which serves the Bitcoin block chain from it. It knows nothing of Bitcoin.
 | `Sediment.HashIndex` | A hash index: a key gives the few payloads whose 2-byte fingerprints match in its bucket. The directory of the buckets stays in memory. |
 | `Sediment.Seeded` | SipHash-2-4 under a random seed, in Haskell: keys that others can choose go through it before an index cuts them (`Seeded` in `HashIndex`). |
 | `Sediment.Run` | A sorted run: fixed-size records in blocks of 4 kB, and the first key of each block in memory, so that a key takes one read. |
-| `Sediment.Packed` | Sorted records in memory: the recent layer. |
+| `Sediment.Packed` | Records of one size sorted in memory, for the tip layer of haskoin-indexer. |
+| `Sediment.Schema` | The tables of a folder (arrays, slots, indexes, runs with their `combine`) and the `Step` that one block adds to them. |
+| `Sediment.Recent` | The recent layer: the steps above the settled ones as one immutable value, in segments of sorted records merged by size; push, rollback, take-oldest for a fold, and reads that combine the few records of a key. |
 | `Sediment.Fold` | The fold of the recent layer into the base, and the removal of files that no manifest names. |
 | `Sediment.Join` | Reads of the spans of keys across the base and the recent layer. |
 | `Sediment.Manifest` | The manifest: lines of words, a version, and the checks of its lines. Its rename is the commit. |
