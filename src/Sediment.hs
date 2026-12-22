@@ -15,8 +15,13 @@
 -- A writer opens a folder ('open'), pushes one step for each block
 -- ('push'), takes steps back on a reorganisation ('rollback') and calls
 -- 'maintain' to write the oldest steps to the files. Readers take a
--- view ('current'), read from it and let it go ('release'). A view never
--- changes: a push, a rollback or a fold publishes a new one.
+-- view, read from it and let it go ('withView'). A view never changes: a
+-- push, a rollback or a fold publishes a new one.
+--
+-- A view keeps its files open until it is let go. 'withView',
+-- 'withPushed' and 'withRolledBack' do that also after an exception. The
+-- view that 'current', 'push' or 'rollback' gives belongs to the caller,
+-- who calls 'release' on it.
 --
 -- Each table is checked by its name once ('arrayTable', 'slotsTable',
 -- 'indexTable', 'runTable'), and read through what that gives.
@@ -47,12 +52,15 @@ module Sediment
     push,
     RollbackFailure (..),
     rollback,
+    withPushed,
+    withRolledBack,
     Maintained (..),
     FoldFailure (..),
     maintain,
 
     -- * Views
     View,
+    withView,
     current,
     release,
     viewStep,

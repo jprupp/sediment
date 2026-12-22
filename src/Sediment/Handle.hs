@@ -39,9 +39,18 @@
 --
 -- A t'View' is the files of one manifest and one value of the layer. A
 -- push or a rollback makes a new layer, and publishes it with the same
--- files, by one swap. A view is never changed: a request takes one
--- ('current'), answers from it alone, and lets it go ('release'). The
--- files of a manifest count their views, the handle's own included; a
+-- files, by one swap. A view is never changed: a request takes one,
+-- answers from it alone, and lets it go, which 'withView' does whatever
+-- happens in between. 'withPushed' and 'withRolledBack' do the same with
+-- the view that a change gives.
+--
+-- 'current', 'push' and 'rollback' give a view that the caller owns: it
+-- keeps its files open until the caller calls 'release' on it, once,
+-- from any thread. Nothing else lets it go, so an exception between the
+-- two leaks the files. They are for a view that outlives a function, as
+-- one that answers a stream. A read of a view that was let go throws.
+--
+-- The files of a manifest count their views, the handle's own included; a
 -- fold that publishes the files of a new manifest drops the handle's
 -- count of the old ones, and they close when the last view of them lets
 -- go. Reads take no lock: @pread@ at a place moves nothing.
@@ -106,6 +115,9 @@ module Sediment.Handle
 
     -- * Views
     View (..),
+    withView,
+    withPushed,
+    withRolledBack,
     current,
     release,
     viewStep,
@@ -145,7 +157,7 @@ where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, withMVar)
 import Control.Concurrent.STM (STM, TVar, atomically, newTVar, newTVarIO, readTVar, readTVarIO, throwSTM, writeTVar)
-import Control.Exception (IOException, mask_, onException, throwIO, try)
+import Control.Exception (IOException, bracket, mask_, onException, throwIO, try)
 import Control.Monad (forM, forM_, unless, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -423,8 +435,9 @@ withWriter :: Sediment -> (Writer -> IO (Writer, a)) -> IO a
 withWriter sediment change = mask_ . modifyMVar sediment.writer $ \writer ->
   if writer.closed then throwIO closedError else change writer
 
--- | Puts one step on top of the layer and publishes the new view, which
--- is given retained: 'release' it. The step's height is one above the
+-- | Puts one step on top of the layer and publishes the new view. The
+-- caller owns the view that it gives and must 'release' it; 'withPushed'
+-- does. The step's height is one above the
 -- newest, or 0 for an empty folder; its records fit the schema, and its
 -- tags are words that a manifest can hold. A bound never falls. A slots
 -- table that the step grows or fills has a bound in the step, and each
@@ -439,8 +452,9 @@ push sediment step = withWriter sediment $ \writer -> do
     Right layer -> (writer,) . Right <$> publishLayer sediment layer
 
 -- | Drops the steps above a step of the layer, or above the settled
--- step, and publishes the new view, given retained: 'release' it. Memory
--- only. @TooDeep@ below the settled step, and below the newest
+-- step, and publishes the new view. The caller owns the view that it
+-- gives and must 'release' it; 'withRolledBack' does. Memory only.
+-- @TooDeep@ below the settled step, and below the newest
 -- step of a fold under way.
 rollback :: Sediment -> StepId -> IO (Either Recent.RollbackFailure View)
 rollback sediment target = withWriter sediment $ \writer -> do
@@ -560,15 +574,35 @@ dropReader opened = do
   writeTVar opened.readers readers
   pure (if readers == 0 then Just opened else Nothing)
 
--- | The current view, retained: 'release' it when its reads are done.
--- Throws on a closed handle.
+-- | Runs an action on the current view and lets the view go, also after an
+-- exception or a kill: the way to read. Nothing of the view may leave the
+-- action, such as the pull of a 'range'. Throws on a closed handle.
+withView :: Sediment -> (View -> IO a) -> IO a
+withView sediment = bracket (current sediment) release
+
+-- | Pushes a step ('push') and runs an action on its view, which it lets
+-- go also after an exception. The step stays, whatever the action does.
+withPushed :: Sediment -> Step -> (View -> IO a) -> IO (Either Recent.PushFailure a)
+withPushed sediment step = withChanged (push sediment step)
+
+-- | Rolls back to a step ('rollback') and runs an action on the view of
+-- it, which it lets go also after an exception. The rollback stays,
+-- whatever the action does.
+withRolledBack :: Sediment -> StepId -> (View -> IO a) -> IO (Either Recent.RollbackFailure a)
+withRolledBack sediment target = withChanged (rollback sediment target)
+
+withChanged :: IO (Either e View) -> (View -> IO a) -> IO (Either e a)
+withChanged change action = bracket change (mapM_ release) (traverse action)
+
+-- | The current view. The caller owns it and must 'release' it when its
+-- reads are done; 'withView' does. Throws on a closed handle.
 current :: Sediment -> IO View
 current sediment = atomically $ do
   readTVar sediment.published >>= \case
     Nothing -> throwSTM closedError
     Just now -> retain now.opened now.layer
 
--- | Lets a view go. The files of a manifest that a fold replaced close
+-- | Lets a view go: no read of it may follow, nor run. The files of a manifest that a fold replaced close
 -- when their last view lets go. A second release of a view does nothing.
 release :: View -> IO ()
 release view = mask_ $ do
@@ -577,6 +611,14 @@ release view = mask_ $ do
       False -> pure Nothing
       True -> writeTVar view.held False >> dropReader view.opened
   mapM_ closeOpened shut
+
+-- | Throws when a view was let go: its files may be closed, and their
+-- descriptors be those of other files. It finds a mistake of the caller;
+-- it does not hold the view against a release in another thread.
+checkHeld :: View -> IO ()
+checkHeld view = do
+  held <- readTVarIO view.held
+  unless held (throwIO (userError "Sediment: a read of a view that was released"))
 
 -- | Closes the files, once.
 closeOpened :: Opened -> IO ()
@@ -600,6 +642,7 @@ slotCount view table = Recent.slotCount view.layer table.name
 -- a number: fewer at the end.
 element :: View -> ArrayTable -> Word64 -> Int -> IO ByteString
 element view table from wanted = do
+  checkHeld view
   let array = tableIn "array" view.opened.arrays table.name
       n = fromIntegral (max 0 wanted) :: Word64
       inFiles
@@ -617,6 +660,7 @@ element view table from wanted = do
 -- of the manifest, so a fill that the manifest does not hold is empty.
 slot :: View -> SlotsTable -> Word64 -> Int -> IO [Maybe ByteString]
 slot view table from wanted = do
+  checkHeld view
   let slots = tableIn "slots table" view.opened.slots table.name
       total = Recent.slotCount view.layer table.name
       n = fromIntegral (max 0 wanted) :: Word64
@@ -647,6 +691,7 @@ candidates :: View -> IndexTable -> ByteString -> IO [ByteString]
 candidates view table key
   | BS.length key /= table.keySize = pure []
   | otherwise = do
+      checkHeld view
       fromFiles <- forM (tableIn "index" view.opened.indexes table.name) $ \index ->
         HashIndex.candidates index key >>= either (throwIO . userError . (("Sediment: the index " <> BC.unpack table.name <> ": ") <>)) pure
       pure (concat fromFiles <> Recent.candidates view.layer table.name key)
@@ -659,6 +704,7 @@ find :: View -> RunTable -> ByteString -> IO (Maybe ByteString)
 find view table key
   | BS.length key /= table.keySize = pure Nothing
   | otherwise = do
+      checkHeld view
       fromFiles <- concat <$> mapM (\run -> valuesIn table.keySize run key) (tableIn "run" view.opened.runs table.name)
       pure (combined table key (fromFiles <> maybeToList (Recent.find view.layer table.name key)))
 
@@ -696,6 +742,7 @@ valuesIn keySize run key = case blockOf run.keys key of
 -- the view's files: pull from it only while the view is held.
 range :: View -> RunTable -> ByteString -> IO (IO (Maybe (ByteString, ByteString)))
 range view table from = do
+  checkHeld view
   tiers <- mapM (fileCursor table.keySize from) (tableIn "run" view.opened.runs table.name)
   rest <- newIORef (Recent.range view.layer table.name from)
   let fromLayer = do
@@ -704,6 +751,7 @@ range view table from = do
           pair : more -> writeIORef rest more >> pure (Just pair)
   sources <- mapM source (tiers <> [fromLayer])
   let next = do
+        checkHeld view
         heads <- mapM (\(headOf, _) -> readIORef headOf) sources
         case [key | Just (key, _) <- heads] of
           [] -> pure Nothing

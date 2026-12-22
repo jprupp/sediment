@@ -53,7 +53,9 @@ and this project adheres to the
   of another version, keep or schema, and takes the folder back to its manifest
   (the undo list, the counts, the files that no manifest names); `push` and
   `rollback` publish a new view in one swap; `current` and `release` count the
-  views of a manifest's files, which close with the last one; `push` refuses a
+  views of a manifest's files, which close with the last one, and `withView`,
+  `withPushed` and `withRolledBack` let a view go also after an exception; a
+  read of a view that was released throws; `push` refuses a
   step that grows or fills a slots table and gives it no bound, a bound that
   falls, and a fill whose stamp is not from the bound before up to the step's;
   reads over the

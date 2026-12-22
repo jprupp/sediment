@@ -31,7 +31,7 @@ module Sediment.HandleSpec
 where
 
 import Control.Concurrent.STM (readTVarIO)
-import Control.Exception (bracket)
+import Control.Exception (bracket, throwIO)
 import Control.Monad (forM, forM_, when)
 import Data.Bits (shiftL)
 import Data.ByteString (ByteString)
@@ -219,6 +219,50 @@ spec = do
         refused step11 {bounds = [("sp", 7), ("tq", 301)]}
         refused step11 {fills = [("sp", [(2, BS.pack [7, 0, 0])])]}
         pushed sediment step11 {fills = [("sp", [(2, BS.pack [8, 0, 0])])]} >>= release
+    it "lets the view of a bracket go after its action, also when the action throws" $ withFolder $ \folder -> do
+      seed <- newSeed
+      _ <- writeFolder folder schema options.keep seed baseContents
+      withOpen folder schema options $ \sediment -> do
+        let model = Model {files = baseContents, steps = []}
+            step10 = stepOf model 10 sampleSeed
+            -- The views of the files, the handle's own included
+            readersNow = publishedNow sediment >>= \now -> readTVarIO now.opened.readers
+            throws :: IO a -> Expectation
+            throws action = action `shouldThrow` (== userError "stop")
+            stop view = do
+              observed <- readersNow
+              viewStep view `seq` observed `shouldBe` 2
+              throwIO (userError "stop") :: IO ()
+        withView sediment (observe sediment) `shouldReturn` modelReads model
+        readersNow `shouldReturn` 1
+        throws (withView sediment stop)
+        readersNow `shouldReturn` 1
+        -- The change stays when the action throws
+        throws (withPushed sediment step10 stop)
+        readersNow `shouldReturn` 1
+        withView sediment (pure . viewStep) `shouldReturn` Just step10.id
+        withPushed sediment step10 (const (pure ())) `shouldReturn` Left (NotNext 11 step10.id)
+        throws (withRolledBack sediment (fromJust baseContents.settledStep) stop)
+        readersNow `shouldReturn` 1
+        withView sediment (pure . viewStep) `shouldReturn` baseContents.settledStep
+        withPushed sediment step10 (observe sediment) `shouldReturn` Right (modelReads model {steps = [step10]})
+        readersNow `shouldReturn` 1
+    it "refuses a read of a view that was released" $ withFolder $ \folder -> do
+      seed <- newSeed
+      _ <- writeFolder folder schema options.keep seed baseContents
+      withOpen folder schema options $ \sediment -> do
+        let t = tablesOf sediment
+            released :: IO a -> Expectation
+            released action = action `shouldThrow` (== userError "Sediment: a read of a view that was released")
+        view <- current sediment
+        next <- range view t.last "\0\0"
+        release view
+        released (element view t.blk 0 1)
+        released (slot view t.sp 0 1)
+        released (candidates view t.ids (idKey 0))
+        released (find view t.last "\0\0")
+        released (range view t.last "\0\0")
+        released next
   describe "stamp and bound (test 3)" $
     it "reads a fill in the file at or above the bound as empty, and the layer's value over it" $
       withFolder $ \folder -> do
