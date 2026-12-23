@@ -24,6 +24,35 @@ which serves the Bitcoin block chain from it. It knows nothing of Bitcoin.
 | view | An unchanging picture: the files of one manifest and one value of the layer. A reader takes one, answers from it alone and lets it go. |
 | stamp, bound | A slot is added empty and filled once, later, in place. A filled slot starts with a stamp that grows with age. A table of slots has a bound that only rises, and a view takes a slot as filled only if its stamp is below the bound of the view. A fold fills slots at or above the old bound, so no view sees a fill that did not commit. |
 
+## Checksums
+
+The manifest is version 3. A file that is never changed once written has an
+XXH64 in the manifest, in 16 digits of lower-case hex:
+
+```
+index txids base txids.397.idx txids.397.dir 23 2 4 1468167077 91b1c4e80d2f7a36 0c5de2a9b8147f63 seeded
+run addresses base addresses.397.run addresses.397.keys 16 104000000000 7af3082c5de1946b 28c9b7f0461ea3d5
+```
+
+An index has two checksums (`.idx` and `.dir`), a run has two (`.run` and
+`.keys`).
+
+- **Covered:** the `.idx`, `.dir`, `.run` and `.keys` files. The checksum is
+  taken when the file is written, once it is closed and before it is synced.
+- **Not covered:** arrays and slots (a fold changes them in place), the undo
+  list, and damage in memory before a file is written. A checksum finds a file
+  that changed after it was written; it does not find a wrong value that was
+  written.
+- **When it is checked:** before a fold or a join reads old files to write new
+  ones, and by `Sediment.Verify.verify`, which can run beside a running
+  program. Never when the folder is opened, and never when a read is answered.
+- **A mismatch** stops the fold, the join or the command with an error that
+  names the file. Nothing is repaired, retried or skipped. Build the folder
+  again.
+- **Version 2 folders** are refused as another version. They must be built
+  again; there is no migration.
+- `xxhsum -H64 FILE` prints the same value as the manifest holds for FILE.
+
 ## After a crash
 
 - **Safe:** everything up to the settled step. The manifest is written and
@@ -35,7 +64,8 @@ which serves the Bitcoin block chain from it. It knows nothing of Bitcoin.
   one. The caller reads `settled` after `open` and pushes them again from its
   own source, such as the block files of a node.
 - **Not covered:** a folder changed by hand, one on a network file system, and a
-  drive that loses writes it said it had synced. `open` refuses a folder that
+  drive that loses writes it said it had synced. A file damaged later is found
+  only by a checksum (see Checksums), not by `open`. `open` refuses a folder that
   holds table files and no manifest, and changes nothing in it.
 
 ## An example
@@ -97,7 +127,9 @@ example folder = do
 | `Sediment.Fold` | What a fold shares with any store: the recent run written again, and the removal of files that no manifest names. |
 | `Sediment.Join` | Reads of the spans of keys across the base and the recent layer. |
 | `Sediment.Manifest` | The manifest: lines of words, a version, and the checks of its lines. Its rename is the commit. |
-| `Sediment.Manifest.Typed` | The manifest of a folder as a value, version 2: generation, seed, step, and every array, slots table, index and run with its files and counts. |
+| `Sediment.Manifest.Typed` | The manifest of a folder as a value, version 3: generation, seed, step, and every array, slots table, index and run with its files, counts and checksums. |
+| `Sediment.Checksum` | XXH64 of a file, read in pieces (about 1 MiB of memory). |
+| `Sediment.Verify` | `verify`: checks every checksummed file of a folder against its manifest. `checkFile` checks one. |
 | `Sediment.File`, `Sediment.CacheFirst` | Files read at a place with `pread`, from the page cache first and from the drive only when needed. Never `mmap`. |
 | `Sediment.Parallel` | Many reads at once, with the reads already in memory done in the thread of the caller. |
 | `Sediment.Drive` | Durable writes, renames and syncs. |
