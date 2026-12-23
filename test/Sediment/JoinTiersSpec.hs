@@ -184,8 +184,7 @@ rewritten gone run size former recent = do
       collect (sortedStream 2 (map (uncurry runRecord) records))
     decode bytes at
       | at >= BS.length bytes = Right []
-      | otherwise = do
-          (key, value, size') <- runRecordAt 2 bytes at
+      | otherwise = runRecordAt 2 bytes at Left $ \key value size' ->
           ((key, value) :) <$> decode bytes (at + size')
 
 -- | A join by parts of so many bytes, for 'measured'.

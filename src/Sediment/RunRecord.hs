@@ -26,7 +26,7 @@ where
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Internal (unsafeCreate)
-import Data.ByteString.Unsafe (unsafeUseAsCStringLen)
+import Data.ByteString.Unsafe (unsafeDrop, unsafeTake, unsafeUseAsCStringLen)
 import Foreign.Marshal.Utils (copyBytes)
 import Foreign.Ptr (castPtr, plusPtr)
 import Sediment.Vlq (pokeVlq, vlqAt, vlqSize)
@@ -49,13 +49,20 @@ runRecordSize :: Int -> ByteString -> Int -> Int
 runRecordSize keySize bytes at = vlqAt bytes (at + keySize) (const 0) (\size next -> next - at + fromIntegral size)
 {-# INLINE runRecordSize #-}
 
--- | The key, the value and the size of the record that starts at an
--- offset of bytes, for keys of a size, or why it is not whole there.
-runRecordAt :: Int -> ByteString -> Int -> Either String (ByteString, ByteString, Int)
-runRecordAt keySize bytes at
-  | at < 0 || at + keySize >= BS.length bytes = Left ("the bytes end inside the key or the size of the record at " <> show at)
-  | otherwise = vlqAt bytes (at + keySize) Left $ \size next ->
-      let end = next + fromIntegral size
-       in if size > fromIntegral (BS.length bytes) || end > BS.length bytes
-            then Left ("the bytes end inside the value of the record at " <> show at)
-            else Right (BS.take keySize (BS.drop at bytes), BS.take (end - next) (BS.drop next bytes), end - at)
+-- | Reads the record that starts at an offset of bytes, for keys of a
+-- size, and gives its key, its value and its size to the last function,
+-- or the reason why it is not whole there to the other.
+--
+-- Inlined with the two functions, as 'vlqAt' is, so that a walk through
+-- records makes no value of the heap that it does not keep, such as a
+-- triple for each.
+runRecordAt :: Int -> ByteString -> Int -> (String -> r) -> (ByteString -> ByteString -> Int -> r) -> r
+runRecordAt keySize bytes at refused found
+  | at < 0 || at + keySize >= BS.length bytes = refused ("the bytes end inside the key or the size of the record at " <> show at)
+  | otherwise = vlqAt bytes (at + keySize) refused $ \size next ->
+      if size > fromIntegral (BS.length bytes - next)
+        then refused ("the bytes end inside the value of the record at " <> show at)
+        else
+          let count = fromIntegral size
+           in found (unsafeTake keySize (unsafeDrop at bytes)) (unsafeTake count (unsafeDrop next bytes)) (next + count - at)
+{-# INLINE runRecordAt #-}

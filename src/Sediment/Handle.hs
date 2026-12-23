@@ -162,7 +162,7 @@ where
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
 import Control.Concurrent.STM (STM, TVar, atomically, newTVar, newTVarIO, readTVar, readTVarIO, throwSTM, writeTVar)
 import Control.Exception (IOException, bracket, finally, mask, mask_, onException, throwIO, try)
-import Control.Monad (foldM, forM, forM_, unless, when)
+import Control.Monad (forM, forM_, unless, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
@@ -181,7 +181,6 @@ import Sediment.File (Expected (..), File (..), openPart)
 import Sediment.Fold (removeUnnamed)
 import Sediment.HashIndex (HashIndex (..), HashLayout (..), KeyCut (..), buildIndex, directoryBytes, indexSize, layoutFor, loadDirectory)
 import Sediment.HashIndex qualified as HashIndex
-import Sediment.Key (compareAt, soughtKey)
 import Sediment.Lock qualified as Lock
 import Sediment.Manifest (FileName, fileName, fileNameText)
 import Sediment.Manifest qualified as Lines
@@ -189,7 +188,7 @@ import Sediment.Manifest.Typed (ArrayEntry (..), IndexEntry (..), Manifest (..),
 import Sediment.Names (isOurs, lockName, manifestName, tablesOf, undoName)
 import Sediment.Recent (Recent, SlotRead (..))
 import Sediment.Recent qualified as Recent
-import Sediment.Run (FirstKeys, Span (..), blockOf, bytesBelow, keysEnd, loadKeys)
+import Sediment.Run (FirstKeys, Span (..), blockFrom, blockOf, blocksAt, bytesBelow, loadKeys)
 import Sediment.RunRecord (runRecordAt, runRecordSize)
 import Sediment.Schema
 import Sediment.Seeded (newSeed)
@@ -733,103 +732,108 @@ valuesIn :: Int -> RunFile -> ByteString -> IO [ByteString]
 valuesIn keySize run key = case blockOf run.keys key of
   Nothing -> pure []
   Just block -> do
-    bytes <- run.file.range block.offset block.size
-    either (throwIO . userError . ("Sediment: a run: " <>)) pure (bytesBelow keySize (runRecordSize keySize) key bytes >>= valuesAt bytes)
+    bytes <- blocksIn run block
+    orBroken (bytesBelow keySize (runRecordSize keySize) key bytes >>= valuesAt bytes)
   where
     valuesAt bytes at
       | at >= BS.length bytes = Right []
-      | otherwise = do
-          (found, value, size) <- runRecordAt keySize bytes at
+      | otherwise = runRecordAt keySize bytes at Left $ \found value size ->
           if found == key then (value :) <$> valuesAt bytes (at + size) else Right []
+
+-- | The bytes of blocks of a tier: one read.
+blocksIn :: RunFile -> Span -> IO ByteString
+blocksIn run blocks = do
+  bytes <- run.file.range blocks.offset blocks.size
+  when (BS.length bytes /= blocks.size) . orBroken $
+    Left ("the file ends inside the " <> show blocks.size <> " bytes of blocks at " <> show blocks.offset)
+  pure bytes
+
+-- | What was read of a run, or the error that it is not what was written.
+orBroken :: Either String a -> IO a
+orBroken = either (throwIO . userError . ("Sediment: a run: " <>)) pure
 
 -- | The keys of a run from a key up, in key order, each with its value
 -- as 'find' gives it; keys that are gone are left out. The answer is a
 -- pull: each call gives the next key, or 'Nothing' at the end. It reads
--- the tiers of the view a few blocks at a time, as it goes, and holds
--- the view's files: pull from it only while the view is held.
+-- the tiers of the view as it goes: nothing before the first call, then
+-- the block of the key in each tier, as 'find' does, then several blocks
+-- at a time. It holds the view's files: pull from it only while the view
+-- is held.
 range :: View -> RunTable -> ByteString -> IO (IO (Maybe (ByteString, ByteString)))
 range view table from = do
   checkHeld view
-  tiers <- mapM (fileCursor table.keySize from) (tableIn "run" view.opened.runs table.name)
-  rest <- newIORef (Recent.range view.layer table.name from)
-  let fromLayer = do
-        readIORef rest >>= \case
-          [] -> pure End
-          (key, value) : more -> writeIORef rest more >> pure (Row key value)
-  sources <- mapM source (tiers <> [fromLayer])
+  let layer = foldr (\(key, value) -> Row key value) End (Recent.range view.layer table.name from)
+  sources <- newIORef (map (tierRows table.keySize from) (tableIn "run" view.opened.runs table.name) <> [layer])
   let next = do
         checkHeld view
-        foldM least End sources >>= \case
-          End -> pure Nothing
-          Row key _ -> do
-            values <- taken key sources
+        rows <- readIORef sources >>= readUp
+        case lowest rows of
+          NoRow -> writeIORef sources [] >> pure Nothing
+          Lowest key values rest -> do
+            writeIORef sources rest
             maybe next (\value -> pure (Just (key, value))) (combined table key values)
   pure next
+
+-- | The records of a source of a range from its next one on, in key
+-- order: made one by one, as they are asked for.
+data Rows
+  = -- | a key, its value and the records after it
+    Row !ByteString !ByteString Rows
+  | -- | the records that a read of the file gives
+    Unread (IO Rows)
+  | End
+
+-- | The sources that have a record, in their order, each read up to it.
+readUp :: [Rows] -> IO [Rows]
+readUp = \case
+  [] -> pure []
+  End : others -> readUp others
+  Unread more : others -> more >>= readUp . (: others)
+  source : others -> (source :) <$> readUp others
+
+-- | The lowest key of the next records of sources, its values in the
+-- order of the sources, and the sources after it.
+data Lowest
+  = Lowest !ByteString ![ByteString] ![Rows]
+  | -- | no source has a record
+    NoRow
+
+-- | The lowest key of sources that are 'readUp'.
+lowest :: [Rows] -> Lowest
+lowest = \case
+  source@(Row key _ _) : others -> case lowest others of
+    Lowest other values rest | other < key -> Lowest other values (source : rest)
+    Lowest other values rest | other == key -> case valuesOf key source of (older, after) -> Lowest key (older <> values) (after : rest)
+    _ -> case valuesOf key source of (values, after) -> Lowest key values (after : others)
+  _ -> NoRow
+
+-- | The values of a key at the start of the records of a source, and the
+-- records after them. A tier that a fold, a join or a builder wrote has
+-- one record for each key, but the format allows more, and 'find' reads
+-- them all. They are all of one block, so this reads no file.
+valuesOf :: ByteString -> Rows -> ([ByteString], Rows)
+valuesOf key = \case
+  Row other value after | other == key -> case valuesOf key after of (values, rest) -> (value : values, rest)
+  rows -> ([], rows)
+
+-- | The records of a tier from the first key not below a key. The first
+-- read is the block of the key alone, as in 'find': most ranges are a few
+-- records. The later ones are of 4, 8 and then 16 blocks, 64 kB, the most
+-- that 'Sediment.CacheFirst.readAt' copies without handing its core over.
+-- Each is whole blocks, so no record is cut between two reads.
+tierRows :: Int -> ByteString -> RunFile -> Rows
+tierRows keySize from run = blocks (blockFrom run.keys from) 1 (\bytes -> bytesBelow keySize (runRecordSize keySize) from bytes)
   where
-    source pull = pull >>= newIORef >>= \headOf -> pure (headOf, pull)
-    -- the row of the lowest key at the heads of the sources
-    least lowest (headOf, _) = do
-      row <- readIORef headOf
-      pure $ case (lowest, row) of
-        (Row key _, Row other _) | key <= other -> lowest
-        (_, End) -> lowest
-        _ -> row
-    -- the values of a key at the heads of the sources, in their order
-    taken _ [] = pure []
-    taken key sources@((headOf, pull) : others) =
-      readIORef headOf >>= \case
-        Row other value | other == key -> do
-          pull >>= writeIORef headOf
-          (value :) <$> taken key sources
-        _ -> taken key others
-
--- | The next record of a source of a range: its key and its value.
-data Row = Row !ByteString !ByteString | End
-
--- | What a cursor has read of a tier: the place in the file of the first
--- byte of the buffer, the offset in it of the next record, and the buffer.
-data Cursor = Cursor !Int !Int !ByteString
-
--- | The records of a tier from the first key not below a key, one by
--- one: a pull.
-fileCursor :: Int -> ByteString -> RunFile -> IO (IO Row)
-fileCursor keySize from run = do
-  state <- newIORef (Cursor (maybe 0 (\block -> block.offset) (blockOf run.keys from)) 0 BS.empty)
-  let -- The records below the key are passed over once, before the first
-      seek = do
-        cursor@(Cursor at offset buffer) <- readIORef state >>= whole
-        writeIORef state cursor
-        let size = runRecordSize keySize buffer offset
-        -- one that is not whole stays, for its reader to refuse
-        when (size > 0 && offset + size <= BS.length buffer && compareAt keySize buffer offset sought == LT) $
-          writeIORef state (Cursor at (offset + size) buffer) >> seek
-      next = do
-        Cursor at offset buffer <- readIORef state >>= whole
-        if at + offset >= end
-          then pure End
-          else case runRecordAt keySize buffer offset of
-            Left why -> throwIO (userError ("Sediment: a run: " <> why))
-            Right (key, value, used) -> do
-              writeIORef state (Cursor at (offset + used) buffer)
-              pure (Row key value)
-  seek
-  pure next
-  where
-    end = keysEnd run.keys
-    sought = soughtKey from
-    -- The cursor with its next record whole, if the file has it
-    whole cursor = do
-      headed@(Cursor _ offset buffer) <- filled (keySize + 10) cursor
-      filled (runRecordSize keySize buffer offset) headed
-    -- The cursor with at least so many bytes from its next record on, or
-    -- up to the end of the file
-    filled wanted cursor@(Cursor at offset buffer)
-      | held >= wanted || at + BS.length buffer >= end = pure cursor
-      | otherwise = do
-          more <- run.file.range (at + BS.length buffer) (max 16384 (wanted - held))
-          if BS.null more then pure cursor else filled wanted (Cursor (at + offset) 0 (BS.drop offset buffer <> more))
-      where
-        held = BS.length buffer - offset
+    blocks block many start = case blocksAt run.keys block many of
+      Nothing -> End
+      Just (place, next) -> Unread $ do
+        bytes <- blocksIn run place
+        recordsIn bytes (blocks next (min 16 (max 4 (2 * many))) (const (Right 0))) <$> orBroken (start bytes)
+    -- The records of blocks from an offset on, then those after them
+    recordsIn bytes after at
+      | at >= BS.length bytes = after
+      | otherwise = runRecordAt keySize bytes at (Unread . orBroken . Left) $ \key value size ->
+          Row key value (recordsIn bytes after (at + size))
 
 -- | The newest value of a tag: of the layer's steps, or the manifest's.
 tag :: View -> ByteString -> Maybe ByteString

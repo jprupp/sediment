@@ -373,6 +373,5 @@ valueIn table bytes key = case blockOf table key of
   where
     walk part at
       | at >= BS.length part = Right Nothing
-      | otherwise = do
-          (other, value, size) <- runRecordAt 3 part at
+      | otherwise = runRecordAt 3 part at Left $ \other value size ->
           if other == key then Right (Just value) else walk part (at + size)

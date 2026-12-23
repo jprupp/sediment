@@ -711,6 +711,5 @@ baseRecords view name = case Map.findWithDefault [] name view.opened.runs of
   where
     decode bytes at
       | at >= BS.length bytes = Right []
-      | otherwise = do
-          (key, value, size) <- runRecordAt 2 bytes at
+      | otherwise = runRecordAt 2 bytes at Left $ \key value size ->
           ((key, value) :) <$> decode bytes (at + size)

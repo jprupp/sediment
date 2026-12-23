@@ -13,15 +13,17 @@ import Data.Bits (shiftL, shiftR, (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
+import Data.IORef (modifyIORef, newIORef, readIORef)
 import Data.List (nub)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromJust)
+import Data.Maybe (fromJust, fromMaybe)
 import Data.Word (Word32)
+import Sediment.File (File (..))
 import Sediment.Folder (withFolder)
 import Sediment.Handle
 import Sediment.HandleSpec (pushed, rolledBack, withOpen)
-import Sediment.Run (cutsOf)
+import Sediment.Run (Span (..), blockOf, cutsOf, keysEnd)
 import Sediment.Schema
 import Sediment.Seeded (newSeed)
 import Sediment.Settle (maintain)
@@ -68,6 +70,60 @@ spec = do
           -- older of the two
           maintain sediment `shouldReturn` Right (Folded 3)
           current sediment >>= firstRead 5
+
+  describe "the reads of a range" $ do
+    it "are none before the first row, then the block of the key alone in each tier" $
+      withReads $ \view table readsNow -> do
+        let from = keyOf 10 650
+        next <- range view table from
+        readsNow `shouldReturn` [[], []]
+        pull 5 next `shouldReturn` [(keyOf 10 n, plainValue) | n <- [650 .. 654]]
+        -- The recent tier is one block, and its one key is above
+        readsNow `shouldReturn` [[fromMaybe (Span 0 (keysEnd tier.keys)) (blockOf tier.keys from)] | tier <- view.opened.runs Map.! "run"]
+    it "are of 4, 8 and then 16 blocks, one after the other, after the first" $
+      withReads $ \view table readsNow -> do
+        rows <- range view table (keyOf 10 0) >>= pull maxBound
+        length rows `shouldBe` keyCount
+        let tables = [tier.keys | tier <- view.opened.runs Map.! "run"]
+            blocksOf keys = [Span at (next - at) | let starts = 0 : map fst (cutsOf keys 1), (at, next) <- zip starts (drop 1 starts <> [keysEnd keys])]
+            joined blocks = Span (minimum (map (.offset) blocks)) (sum (map (.size) blocks))
+            grouped (many : others) blocks@(_ : _) = joined (take many blocks) : grouped others (drop many blocks)
+            grouped _ _ = []
+        map (length . blocksOf) tables `shouldSatisfy` any (> 1 + 4 + 8 + 16)
+        readsNow `shouldReturn` map (grouped (1 : 4 : 8 : repeat 16) . blocksOf) tables
+    it "refuse a file that ends inside a block, also where a record ends" $
+      withReads $ \view table _ -> do
+        let recordSize = 10 + 1 + BS.length plainValue
+            cut _ from size = \file -> file.range from (size - recordSize)
+        next <- range (withRanges cut view) table (keyOf 10 0)
+        pull maxBound next `shouldThrow` anyIOException
+
+-- | A view of a folder with a base tier of 'keyCount' records and a
+-- recent tier of one record, of their largest key, each with
+-- 'plainValue'; the table; and the reads of each tier through the view,
+-- in their order.
+withReads :: (View -> RunTable -> IO [[Span]] -> IO ()) -> IO ()
+withReads act = withFolder $ \folder -> do
+  seed <- newSeed
+  let records = [(keyOf 10 n, plainValue) | n <- [0 .. keyCount - 1]]
+      contents = emptyContents {settledStep = Just (StepId 9 "settled"), runRecords = Map.fromList [("run", [records, take 1 (reverse records)])]}
+      options = Options {keep = 100, foldEvery = 144, joinAbove = 1000000000}
+  _ <- writeFolder folder (schemaOf 10) options.keep seed contents
+  withOpen folder (schemaOf 10) options $ \sediment -> withView sediment $ \view -> do
+    done <- newIORef []
+    let counted tier from size file = modifyIORef done ((tier, Span from size) :) >> file.range from size
+        readsNow = (\made -> [[place | (tier, place) <- reverse made, tier == n] | n <- [0, 1]]) <$> readIORef done
+    act (withRanges counted view) (fromJust (runTable sediment "run")) readsNow
+
+-- | A view whose reads of a run go through a function of the number of
+-- the tier, the offset, the size and the file.
+withRanges :: (Int -> Int -> Int -> File IO -> IO ByteString) -> View -> View
+withRanges change view = View {opened = view.opened {shut = view.opened.shut, runs = Map.map (zipWith through [0 ..]) view.opened.runs}, layer = view.layer, held = view.held}
+  where
+    through tier run = RunFile {keys = run.keys, file = File {size = run.file.size, range = \from size -> change tier from size run.file}}
+
+plainValue :: ByteString
+plainValue = BC.replicate 100 'v'
 
 -- | The records of each tier in key order: base, recent, then the steps
 -- of the layer.

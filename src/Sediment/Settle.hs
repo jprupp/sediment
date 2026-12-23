@@ -700,8 +700,7 @@ decodeRecords keySize bytes = go 0
   where
     go at
       | at >= BS.length bytes = Right []
-      | otherwise = do
-          (key, value, size) <- runRecordAt keySize bytes at
+      | otherwise = runRecordAt keySize bytes at Left $ \key value size ->
           ((key, value) :) <$> go (at + size)
 
 -- | A table being built with the records of these bytes added, walked by
