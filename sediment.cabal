@@ -51,6 +51,7 @@ library
       Sediment.Handle
       Sediment.HashIndex
       Sediment.Join
+      Sediment.Key
       Sediment.Lock
       Sediment.Manifest
       Sediment.Manifest.Typed
@@ -110,6 +111,7 @@ test-suite spec
       Sediment.HashIndexSpec
       Sediment.Hex
       Sediment.JoinTiersSpec
+      Sediment.KeySpec
       Sediment.Manifest.TypedSpec
       Sediment.ManifestSpec
       Sediment.OpenedFiles

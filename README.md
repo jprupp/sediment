@@ -89,6 +89,7 @@ example folder = do
 | `Sediment.HashIndex` | A hash index: a key gives the few payloads whose 2-byte fingerprints match in its bucket. The directory of the buckets stays in memory. |
 | `Sediment.Seeded` | SipHash-2-4 under a random seed, in Haskell (`keyed`, and `keyed128` with 128 bits of output): keys that others can choose go through it before an index cuts them (`Seeded` in `HashIndex`). |
 | `Sediment.Run` | A sorted run: fixed-size records in blocks of 4 kB, and the first key of each block in memory, so that a key takes one read. |
+| `Sediment.Key` | A key compared with the keys inside a string of records, eight bytes at a time. |
 | `Sediment.Packed` | Records of one size sorted in memory, for the tip layer of haskoin-indexer. |
 | `Sediment.Schema` | The tables of a folder (arrays, slots, indexes, runs with their `combine`) and the `Step` that one block adds to them. |
 | `Sediment.Recent` | The recent layer: the steps above the settled ones as one immutable value, in segments of sorted records merged by size; push, rollback, take-oldest for a fold, and reads that combine the few records of a key. |

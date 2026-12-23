@@ -83,3 +83,5 @@ and this project adheres to the
   again. A read
   combines a run key's values from an empty value, so a key that is not there
   is one that is gone.
+- `Sediment.Key`: a key compared with the keys inside a string of records, eight
+  bytes at a time and without a slice for each.

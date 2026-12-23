@@ -141,6 +141,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Builder (Builder, byteString, toLazyByteString, word16BE, word32BE)
 import Data.ByteString.Lazy qualified as BL
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Sediment.Key (compareAt, soughtKey)
 import System.IO (BufferMode (BlockBuffering), Handle, IOMode (WriteMode), hClose, hSetBuffering, openBinaryFile)
 
 -- | The most bytes of a block, unless one key alone has more: 4,096, the
@@ -654,15 +655,18 @@ data Span = Span
 -- more: see the head of the module.
 blockOf :: FirstKeys -> ByteString -> Maybe Span
 blockOf keys key
-  | count == 0 || key < entryKey keys 0 = Nothing
+  | count == 0 || startOf 0 == GT = Nothing
   | otherwise = Just (spanOf (search 0 count))
   where
     count = keysBlockCount keys
+    sought = soughtKey key
+    -- How the first key of a block compares with the key
+    startOf block = compareAt keys.keySize keys.entries (block * entrySize keys.keySize) sought
     -- The last block whose first key is not above the key is from low,
     -- whose first key is not above it, to before high
     search low high
       | high - low <= 1 = low
-      | entryKey keys middle <= key = search middle high
+      | startOf middle /= GT = search middle high
       | otherwise = search low middle
       where
         middle = (low + high) `div` 2
@@ -694,10 +698,11 @@ bytesBelow ::
   Either String Int
 bytesBelow keySize sizeAt key records = go 0
   where
+    sought = soughtKey key
     go !at
       | at >= BS.length records = Right at
       | size < max 1 keySize || at + size > BS.length records = Left ("the record at offset " <> show at <> " of a block of a sorted file is not whole")
-      | BS.take keySize (BS.drop at records) >= key = Right at
+      | compareAt keySize records at sought /= LT = Right at
       | otherwise = go (at + size)
       where
         size = sizeAt records at
@@ -719,11 +724,12 @@ recordsBelow ::
   Int
 recordsBelow recordSize key records = go 0 (BS.length records `div` recordSize)
   where
+    sought = soughtKey key
     -- The first record of [low, high] whose key is not below the key
     go :: Int -> Int -> Int
     go !low !high
       | low >= high = low
-      | BS.take (BS.length key) (BS.drop (middle * recordSize) records) < key = go (middle + 1) high
+      | compareAt (BS.length key) records (middle * recordSize) sought == LT = go (middle + 1) high
       | otherwise = go low middle
       where
         middle = (low + high) `div` 2
