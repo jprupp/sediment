@@ -1,0 +1,200 @@
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE OverloadedRecordDot #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE NoFieldSelectors #-}
+
+-- | Point reads and ranges through the handle, on runs of many blocks
+-- with keys of 8 bytes and more, against a map: in the base tier, the
+-- recent tier and the layer at once.
+module Sediment.ManyBlocksSpec (spec) where
+
+import Control.Monad (foldM, forM, forM_)
+import Data.Bits (shiftL, shiftR, (.|.))
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as BC
+import Data.List (nub)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
+import Data.Maybe (fromJust)
+import Data.Word (Word32)
+import Sediment.Folder (withFolder)
+import Sediment.Handle
+import Sediment.HandleSpec (pushed, rolledBack, withOpen)
+import Sediment.Run (cutsOf)
+import Sediment.Schema
+import Sediment.Seeded (newSeed)
+import Sediment.Settle (maintain)
+import Sediment.Written
+import System.Mem (getAllocationCounter)
+import Test.Hspec
+import Test.Hspec.QuickCheck (modifyMaxSuccess, prop)
+import Test.QuickCheck
+
+spec :: Spec
+spec = do
+  describe "runs of many blocks" $
+    modifyMaxSuccess (const 4) $
+      forM_ [8, 10, 32] $ \keySize ->
+        prop ("read as a map, with keys of " <> show keySize <> " bytes") $
+          forAllBlind (genTiers keySize) (readAsMap keySize)
+  describe "the first read of a new layer" $
+    it "does no work that a push, a rollback or a fold left" $
+      withFolder $ \folder ->
+        withOpen folder (schemaOf 10) Options {keep = 3, foldEvery = 3, joinAbove = 1000000000} $ \sediment -> do
+          let table = fromJust (runTable sediment "run")
+              -- 4,000 keys in each step; the lowest key is of the newest step
+              step height = stepOf height [(keyOf 10 (8 * n + 7 - fromIntegral height), "v") | n <- [0 .. 3999]]
+              -- The bytes that a read of the lowest key of the layer, which
+              -- is below every key of the files, allocates: the first read
+              -- as many as the second, but for a few hundred. A bucket
+              -- table of 4,000 keys alone is 8 KB.
+              firstRead height view = do
+                let key = keyOf 10 (7 - height)
+                    allocated = do
+                      counter <- BS.length key `seq` getAllocationCounter
+                      found <- find view table key
+                      later <- maybe 0 BS.length found `seq` getAllocationCounter
+                      found `shouldBe` Just "v"
+                      pure (counter - later)
+                first <- allocated
+                second <- allocated
+                release view
+                first - second `shouldSatisfy` (< 2000)
+          forM_ [0 .. 5] $ \height -> pushed sediment (step height) >>= firstRead (fromIntegral height)
+          rolledBack sediment (step 4).id >>= firstRead 4
+          pushed sediment (step 5) >>= release
+          -- The layer is steps 0 to 3 and steps 4 and 5: the fold cuts the
+          -- older of the two
+          maintain sediment `shouldReturn` Right (Folded 3)
+          current sediment >>= firstRead 5
+
+-- | The records of each tier in key order: base, recent, then the steps
+-- of the layer.
+data Tiers = Tiers
+  { base :: [(ByteString, ByteString)],
+    recent :: [(ByteString, ByteString)],
+    layer :: [[(ByteString, ByteString)]]
+  }
+
+-- | Compares 'find' and 'range' with a map: at every key that a tier may
+-- have, and just below and above the first and the last key of each block
+-- of each file.
+readAsMap :: Int -> Tiers -> Property
+readAsMap keySize tiers = ioProperty . withFolder $ \folder -> do
+  seed <- newSeed
+  let contents = emptyContents {settledStep = Just (StepId 9 "settled"), runRecords = Map.fromList [("run", [tiers.base, tiers.recent])]}
+      options = Options {keep = 100, foldEvery = 144, joinAbove = 1000000000}
+      model = modelOf tiers
+  _ <- writeFolder folder (schemaOf keySize) options.keep seed contents
+  withOpen folder (schemaOf keySize) options $ \sediment -> do
+    forM_ (zip [10 ..] tiers.layer) $ \(height, records) -> pushed sediment (stepOf height records) >>= release
+    let table = fromJust (runTable sediment "run")
+    withView sediment $ \view -> do
+      let firsts = [map snd (cutsOf file.keys 1) | file <- view.opened.runs Map.! "run"]
+          -- the key before the first key of a block is the last of another
+          edges = concat (zipWith edgesOf [tiers.base, tiers.recent] firsts)
+          near = nub (concat [[below key, key, above key] | key <- edges])
+          starts = near <> ["", BS.replicate keySize 0, BS.replicate keySize 255] <> concat [[BS.take 7 key, BS.take 8 key, key <> "\0"] | key <- take 5 edges]
+      finds <- forM (nub (near <> map (keyOf keySize) [0 .. keyCount])) $ \key -> do
+        found <- find view table key
+        pure (counterexample ("find " <> show key) (found === Map.lookup key model))
+      ranges <- forM starts $ \from -> do
+        rows <- range view table from >>= pull 4
+        pure (counterexample ("range " <> show from) (rows === take 4 (rowsFrom from model)))
+      -- To the end, over many refills of the cursors
+      whole <- forM (take 3 starts) $ \from -> do
+        rows <- range view table from >>= pull maxBound
+        pure (counterexample ("the whole range " <> show from) (rows === rowsFrom from model))
+      pure $
+        conjoin
+          [ counterexample "the files have too few blocks for this test" (map ((>= 5) . length) firsts === [True, True]),
+            conjoin finds,
+            conjoin ranges,
+            conjoin whole
+          ]
+  where
+    rowsFrom from = Map.toAscList . Map.dropWhileAntitone (< from)
+    edgesOf records firsts =
+      let keys = map fst records
+          starts = Map.fromList (map (,()) firsts)
+       in take 1 keys <> [key | (previous, first) <- zip keys (drop 1 keys), first `Map.member` starts, key <- [previous, first]] <> [last keys]
+
+-- | At most so many rows of a range.
+pull :: Int -> IO (Maybe a) -> IO [a]
+pull most next
+  | most <= 0 = pure []
+  | otherwise = next >>= maybe (pure []) (\row -> (row :) <$> pull (most - 1) next)
+
+-- | The value of each key: its records of all tiers, older first.
+modelOf :: Tiers -> Map ByteString ByteString
+modelOf tiers = Map.filter (not . BS.null) (foldl add Map.empty (concat (tiers.base : tiers.recent : tiers.layer)))
+  where
+    add values (key, value) = Map.insert key (combined key (Map.findWithDefault "" key values) value) values
+
+-- | An empty value deletes, one that starts with @+@ goes after the older
+-- one, and any other replaces it: the order of the records counts.
+combined :: ByteString -> ByteString -> ByteString -> ByteString
+combined _ older newer = case BC.uncons newer of
+  Just ('+', more) -> older <> more
+  _ -> newer
+
+schemaOf :: Int -> Schema
+schemaOf keySize = Schema {arrays = [], slots = [], indexes = [], runs = [RunSpec {name = "run", keySize, combine = combined}]}
+
+stepOf :: Word32 -> [(ByteString, ByteString)] -> Step
+stepOf height records =
+  Step
+    { id = StepId height (BC.pack ("step" <> show height)),
+      appended = [],
+      grown = [],
+      fills = [],
+      bounds = [],
+      entries = [],
+      records = [("run", records)],
+      tags = []
+    }
+
+-- | The highest number of a key in 'genTiers'.
+keyCount :: Int
+keyCount = 1200
+
+-- | The key of a number, in the order of the numbers and with room
+-- between two of them. Above 8 bytes, four keys in a row share their
+-- first 8.
+keyOf :: Int -> Int -> ByteString
+keyOf keySize n
+  | keySize == 8 = bytesOf 8 (spread n)
+  | otherwise = bytesOf 8 (spread (n `div` 4)) <> BS.replicate (keySize - 9) 3 <> BS.singleton (fromIntegral (64 * (n `mod` 4) + 32))
+  where
+    spread i = (toInteger i + 1) * 0x000a0b0c0d0e0f11
+
+-- | The keys just below and just above a key, of its size.
+below, above :: ByteString -> ByteString
+below key = bytesOf (BS.length key) (numberOf key - 1)
+above key = bytesOf (BS.length key) (numberOf key + 1)
+
+numberOf :: ByteString -> Integer
+numberOf = BS.foldl' (\n byte -> n `shiftL` 8 .|. toInteger byte) 0
+
+bytesOf :: Int -> Integer -> ByteString
+bytesOf size n = BS.pack [fromInteger (n `shiftR` (8 * i)) | i <- [size - 1, size - 2 .. 0]]
+
+-- | A base tier and a recent tier of many blocks, each with values of
+-- 5,000 and of 20,000 bytes, and three steps.
+genTiers :: Int -> Gen Tiers
+genTiers keySize = do
+  base <- tier 2 [(1, plain)] >>= large
+  recent <- tier 5 newer >>= large
+  layer <- vectorOf 3 (tier 12 newer)
+  pure Tiers {base, recent, layer}
+  where
+    newer = [(2, plain), (1, pure ""), (2, BC.cons '+' <$> plain)]
+    plain = (\size n -> BC.pack (show (n :: Int)) <> BC.replicate size 'x') <$> choose (0, 120) <*> choose (0, 999999)
+    -- one key in so many
+    tier every values = do
+      chosen <- foldM (\keys n -> (\i -> if i == 1 then n : keys else keys) <$> choose (1, every :: Int)) [] [keyCount - 1, keyCount - 2 .. 0]
+      mapM (\n -> (keyOf keySize n,) <$> frequency values) chosen
+    large records = do
+      places <- Map.fromList . (`zip` [5000, 20000, 5000, 20000]) <$> vectorOf 4 (choose (0, length records - 1))
+      pure [(key, maybe value (`BC.replicate` 'y') (Map.lookup place places)) | (place, (key, value)) <- zip [0 ..] records]

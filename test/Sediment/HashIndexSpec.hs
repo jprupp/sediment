@@ -72,6 +72,17 @@ spec = do
     it "refuses counts that are not one for each bucket" $
       directoryOf (HashLayout 2 2 0 AsIs) (VU.fromList [1, 2, 3]) `shouldSatisfy` isLeft
 
+  describe "candidatesIn" $
+    prop "gives the records of a fingerprint, all and no other, in their order" $
+      forAll (elements [0, 1, 2, 3, 20] >>= \count -> vectorOf count (elements [0x0001, 0x0100, 0x0101, 0xffff])) $ \unsorted -> do
+        let fingerprints = sort unsorted
+            layout = HashLayout {bucketBits = 0, fingerprintSize = 2, payloadSize = 1, cut = AsIs}
+            records = zip fingerprints (map BS.singleton [0 ..])
+            bucket = BS.concat [BS.pack [fromIntegral (f `div` 256), fromIntegral f] <> payload | (f, payload) <- records]
+        conjoin
+          [ candidatesIn layout bucket sought === [payload | (f, payload) <- records, f == sought]
+          | sought <- [0x0000, 0x0001, 0x0002, 0x0100, 0x0101, 0x0200, 0xffff]
+          ]
   describe "candidates" $ do
     prop "finds the payload of every key among its candidates" $ \(Keys keys) bits -> do
       let layout = HashLayout {bucketBits = bits `mod` 12, fingerprintSize = 2, payloadSize = 4, cut = AsIs}
