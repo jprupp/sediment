@@ -98,6 +98,12 @@ spec = do
       -- first two of them 7,000
       fmap (\keys -> blocksAt keys 0 4) (tableOf 2 [("0001", 4000), ("0002", 3000), ("0003", 22000), ("0004", 10)])
         `shouldBe` Right (Just (Span 0 7000, 2))
+    it "gives several blocks larger than 4,096 bytes when they fit in the bytes of those asked for" $ do
+      -- Five records of 5,000 bytes, each a block alone: all of them fit
+      -- in 16 × 4,096 bytes, and two of the first four in 4 × 4,096
+      let blocks many = fmap (\keys -> blocksAt keys 0 many) (tableOf 2 [(key, 5000) | key <- ["0001", "0002", "0003", "0004", "0005"]])
+      blocks 16 `shouldBe` Right (Just (Span 0 25000, 5))
+      blocks 4 `shouldBe` Right (Just (Span 0 10000, 2))
     it "gives one block whole, whatever its size" $
       fmap (\keys -> blocksAt keys 2 16) (tableOf 2 [("0001", 4000), ("0002", 3000), ("0003", 90000), ("0004", 10)])
         `shouldBe` Right (Just (Span 7000 90000, 3))

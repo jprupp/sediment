@@ -819,8 +819,10 @@ valuesOf key = \case
 -- | The records of a tier from the first key not below a key. The first
 -- read is the block of the key alone, as in 'find': most ranges are a few
 -- records. The later ones are of 4, 8 and then 16 blocks, 64 kB, the most
--- that 'Sediment.CacheFirst.readAt' copies without handing its core over.
--- Each is whole blocks, so no record is cut between two reads.
+-- that 'Sediment.CacheFirst.readAt' copies without handing its core over,
+-- or of fewer where records larger than a block would make them more than
+-- 16, 32 and 64 kB ('blocksAt'). Each is whole blocks, so no record is
+-- cut between two reads.
 tierRows :: Int -> ByteString -> RunFile -> Rows
 tierRows keySize from run = blocks (blockFrom run.keys from) 1 (\bytes -> bytesBelow keySize (runRecordSize keySize) from bytes)
   where

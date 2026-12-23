@@ -73,7 +73,7 @@ spec = do
 
   describe "the reads of a range" $ do
     it "are none before the first row, then the block of the key alone in each tier" $
-      withReads $ \view table readsNow -> do
+      withReads plainValue $ \view table readsNow -> do
         let from = keyOf 10 650
         next <- range view table from
         readsNow `shouldReturn` [[], []]
@@ -81,7 +81,7 @@ spec = do
         -- The recent tier is one block, and its one key is above
         readsNow `shouldReturn` [[fromMaybe (Span 0 (keysEnd tier.keys)) (blockOf tier.keys from)] | tier <- view.opened.runs Map.! "run"]
     it "are of 4, 8 and then 16 blocks, one after the other, after the first" $
-      withReads $ \view table readsNow -> do
+      withReads plainValue $ \view table readsNow -> do
         rows <- range view table (keyOf 10 0) >>= pull maxBound
         length rows `shouldBe` keyCount
         let tables = [tier.keys | tier <- view.opened.runs Map.! "run"]
@@ -91,21 +91,27 @@ spec = do
             grouped _ _ = []
         map (length . blocksOf) tables `shouldSatisfy` any (> 1 + 4 + 8 + 16)
         readsNow `shouldReturn` map (grouped (1 : 4 : 8 : repeat 16) . blocksOf) tables
+    it "are of 2, 4 and then 8 blocks after the first where each block is a record of 5,012 bytes" $
+      -- 4, 8 and 16 of them are more than 16, 32 and 64 kB
+      withReads (BC.replicate 5000 'v') $ \view table readsNow -> do
+        rows <- range view table (keyOf 10 0) >>= pull 23
+        length rows `shouldBe` 23
+        map (map (.size)) <$> readsNow `shouldReturn` [map (* 5012) [1, 2, 4, 8, 8], [5012]]
     it "refuse a file that ends inside a block, also where a record ends" $
-      withReads $ \view table _ -> do
+      withReads plainValue $ \view table _ -> do
         let recordSize = 10 + 1 + BS.length plainValue
             cut _ from size = \file -> file.range from (size - recordSize)
         next <- range (withRanges cut view) table (keyOf 10 0)
         pull maxBound next `shouldThrow` anyIOException
 
 -- | A view of a folder with a base tier of 'keyCount' records and a
--- recent tier of one record, of their largest key, each with
--- 'plainValue'; the table; and the reads of each tier through the view,
--- in their order.
-withReads :: (View -> RunTable -> IO [[Span]] -> IO ()) -> IO ()
-withReads act = withFolder $ \folder -> do
+-- recent tier of one record, of their largest key, each with the same
+-- value; the table; and the reads of each tier through the view, in their
+-- order.
+withReads :: ByteString -> (View -> RunTable -> IO [[Span]] -> IO ()) -> IO ()
+withReads value act = withFolder $ \folder -> do
   seed <- newSeed
-  let records = [(keyOf 10 n, plainValue) | n <- [0 .. keyCount - 1]]
+  let records = [(keyOf 10 n, value) | n <- [0 .. keyCount - 1]]
       contents = emptyContents {settledStep = Just (StepId 9 "settled"), runRecords = Map.fromList [("run", [records, take 1 (reverse records)])]}
       options = Options {keep = 100, foldEvery = 144, joinAbove = 1000000000}
   _ <- writeFolder folder (schemaOf 10) options.keep seed contents

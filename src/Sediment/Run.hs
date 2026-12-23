@@ -676,10 +676,10 @@ blockFrom keys key = max 0 (lastNotAbove keys key)
 
 -- | So many blocks one after the other, from the one of a number, for a
 -- read of them all at once, with the number of the block after them:
--- fewer at the end of the file, and 'Nothing' past it. They have
--- 'blockSize' bytes each at most, all together: where a record larger
--- than a block makes them more, only the first half of them is given, or
--- the half of that, down to one block, whatever its size.
+-- fewer at the end of the file, and 'Nothing' past it. All together they
+-- have at most 'blockSize' bytes for each block asked for: where records
+-- larger than a block make them more, only the first half of them is
+-- given, or the half of that, down to one block, whatever its size.
 blocksAt :: FirstKeys -> Int -> Int -> Maybe (Span, Int)
 blocksAt keys block many
   | block >= count = Nothing
@@ -687,7 +687,7 @@ blocksAt keys block many
   where
     count = keysBlockCount keys
     fitting some
-      | some > 1 && whole.size > some * blockSize = fitting (some `div` 2)
+      | some > 1 && whole.size > many * blockSize = fitting (some `div` 2)
       | otherwise = (whole, block + some)
       where
         whole = spanOf keys block (block + some)
