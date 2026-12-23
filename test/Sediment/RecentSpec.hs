@@ -695,10 +695,17 @@ runOps recent model ((number, op) : ops) = do
           | otherwise -> failure ("take-oldest " <> show count <> " gave " <> show taken <> " and the model " <> show wanted)
         (Nothing, Nothing) -> pure (recent, model)
         (got, wanted) -> failure ("take-oldest " <> show count <> " gave " <> show (fmap fst got) <> " and the model " <> show (fmap fst wanted))
+  -- The bound in "Sediment.Recent": oldest first, every segment after the
+  -- oldest covers more steps than the next, so k segments hold at least
+  -- 1 + k(k-1)/2 steps.
   let sizes = Recent.segmentSizes recent'
-      bound = 2 + log2 (Recent.held recent')
-  if sum sizes /= Recent.held recent' || length sizes > bound
-    then failure ("segments " <> show sizes <> " for " <> show (Recent.held recent') <> " steps")
+      held = Recent.held recent'
+      count = length sizes
+      falling = drop 1 sizes
+  if sum sizes /= held
+    || or (zipWith (<=) falling (drop 1 falling))
+    || (count > 0 && 2 * (held - 1) < count * (count - 1))
+    then failure ("segments " <> show sizes <> " for " <> show held <> " steps")
     else pure ()
   case [(what, got, wanted) | ((what, got), (_, wanted)) <- zip (observe (layerReads recent')) (observe (modelReads model')), got /= wanted] of
     [] -> runOps recent' model' ops
@@ -706,5 +713,3 @@ runOps recent model ((number, op) : ops) = do
   where
     failure :: String -> Either String a
     failure why = Left ("after change " <> show number <> " (" <> take 300 (show op) <> "): " <> why)
-    log2 :: Int -> Int
-    log2 n = length (takeWhile (<= n) (iterate (* 2) 1)) - 1

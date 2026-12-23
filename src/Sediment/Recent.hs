@@ -35,8 +35,20 @@
 -- segments while the newer covers at least as many steps as the older.
 -- That holds the merges of two segments of equal size, as in a binary
 -- counter, and also folds in the odd sizes that a rollback or a
--- take-oldest leaves, so 116 steps are at most 7 segments. Values of
--- neighbouring steps share every segment but the newest few.
+-- take-oldest leaves. Values of neighbouring steps share every segment
+-- but the newest few.
+--
+-- __The bound.__ Newest first, every segment but the oldest covers fewer
+-- steps than the one below it. A push keeps this: 'settle' merges the
+-- two newest until the newest is the smaller, and leaves the older pairs
+-- alone. A rollback drops the newest segments and shrinks the one left
+-- newest, which stays smaller than the one below it. A take-oldest drops
+-- the oldest segments and shrinks the one left oldest, which the rule
+-- leaves free. So the newest @k - 1@ of @k@ segments cover distinct
+-- counts, at least @1 + 2 + ... + (k - 1)@ steps, and the oldest at
+-- least one: @k@ segments hold at least @1 + k(k-1)/2@ steps. 116 steps
+-- are at most 15 segments; with pushes alone the sizes are a binary
+-- counter's, at most 7.
 --
 -- 'rollback' drops the segments above its target and filters the one
 -- that straddles it; 'takeOldest' takes the oldest steps the same way,
