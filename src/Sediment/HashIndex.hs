@@ -71,7 +71,7 @@
 -- or part by part, a range of buckets at a time, when its records do not
 -- fit in memory ('buildPart', 'directoryOf').
 -- The records of an index can be taken back out ('indexRecords'), so a
--- fold makes the recent index of a kind again from the one before it and
+-- fold makes the recent index of a table again from the one before it and
 -- its new records, and a join makes a new base from both tiers.
 module Sediment.HashIndex
   ( -- * The layout

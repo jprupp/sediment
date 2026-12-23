@@ -9,14 +9,14 @@
 -- Stability   : experimental
 -- Portability : POSIX
 --
--- What the two sorted files of the index share: their records in blocks
+-- What the files of a sorted run share: their records in blocks
 -- of 4 kB, and the table of the first key of each block, which finds the
 -- block of a key with no read of the disk.
 --
 -- == The problem
 --
--- The file of transaction ids and the address file are sorted by a key,
--- and hold 1.5 billion records each. A search by halves in such a file is
+-- In haskoin-indexer, the file of transaction ids and the address file
+-- are sorted runs, and hold 1.5 billion records each. A search by halves in such a file is
 -- 30 reads of the disk. The wallet asks about thousands of addresses in
 -- one sync, most of them never used, so a lookup must cost one read,
 -- whether the key is in the file or not.

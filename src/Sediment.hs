@@ -72,8 +72,10 @@
 -- above the settled one. The caller reads 'settled' after 'open' and pushes
 -- those steps again from its own source (for a chain, the node's block
 -- files). Also not covered: a folder whose files were changed by hand,
--- and a drive that loses synced writes. 'open' refuses a folder with table
--- files and no manifest, and changes nothing in it.
+-- and a drive that loses synced writes. A file that was damaged later is
+-- found only by a checksum ("Sediment.Verify"), not by 'open'. 'open'
+-- refuses a folder with table files and no manifest, and changes nothing
+-- in it.
 --
 -- == Use
 --

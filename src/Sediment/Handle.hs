@@ -67,7 +67,7 @@
 -- a change or after it, never between the swap of the published value
 -- and the closes or counts that go with it. The folder on the drive
 -- changes only at 'open' (recovery, from the manifest and the undo list
--- alone, never from a count held in memory) and in the fold, whose one
+-- alone, never from a count held in memory) and in the fold and the join, whose one
 -- commit is the rename of the manifest, after every file it names is
 -- synced.
 --

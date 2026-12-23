@@ -7,8 +7,8 @@
 -- Stability   : experimental
 -- Portability : POSIX
 --
--- The manifest of a store: a small text file that names every file of
--- the store and gives the counts of their records. Its write is the one
+-- The manifest of a folder: a small text file that names every file of
+-- the folder and gives the counts of their records. Its write is the one
 -- commit of a fold and of a join: a new manifest is written beside the
 -- old one and renamed over it ('Sediment.Drive.writeDurably'), so a
 -- reader sees the store before the change or after it, never between.
