@@ -13,7 +13,7 @@ import Data.Either (isLeft)
 import Data.Maybe (fromMaybe)
 import Sediment.Checksum (Checksum (..), checksumHex)
 import Sediment.Hex (hex)
-import Sediment.Manifest (FileName, LinesFailure (..), fileName, fileNameText)
+import Sediment.Manifest (FileName, LinesFailure (..), fileName, fileNameText, versionOf)
 import Sediment.Manifest.Typed
 import Sediment.Seeded (Seed, seedFromBytes)
 import Test.Hspec
@@ -22,6 +22,9 @@ import Test.QuickCheck
 
 spec :: Spec
 spec = do
+  describe "formatVersion" $
+    prop "is the version on the first line of every manifest written" $ \(Valid manifest) ->
+      (versionOf formatName <$> encodeManifest manifest) === Right (Just formatVersion)
   describe "decodeManifest" $ do
     it "reads the example of the design" $
       decodeManifest designText `shouldBe` Right designManifest

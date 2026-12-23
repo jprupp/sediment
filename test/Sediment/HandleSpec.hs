@@ -46,6 +46,7 @@ import Data.Maybe (fromJust)
 import Data.Word (Word32, Word64, Word8)
 import Sediment.Folder (withFolder)
 import Sediment.Handle
+import Sediment.Manifest.Typed (formatName, formatVersion)
 import Sediment.Schema
 import Sediment.Seeded (newSeed, seedFromBytes)
 import Sediment.Slots (UndoList (..), encodeUndo)
@@ -72,6 +73,10 @@ spec = do
       names <- listDirectory folder
       sort names `shouldBe` sort (["manifest", "writer.lock", "blk.arr", "sp.slt", "tq.slt", "ids.0.idx", "ids.0.dir"] <> concat [[fileOf name ".0.run", fileOf name ".0.keys"] | name <- ["last", "acts"]])
       withOpen folder schema options $ \sediment -> settled sediment `shouldReturn` Nothing
+    it "writes a manifest whose first line is the format's name and version" $ withFolder $ \folder -> do
+      withOpen folder schema options (const (pure ()))
+      bytes <- BS.readFile (folder </> "manifest")
+      take 1 (BC.lines bytes) `shouldBe` [formatName <> " " <> BC.pack (show formatVersion)]
     it "refuses a folder whose lock is held, and opens it once let go" $ withFolder $ \folder ->
       withOpen folder schema options $ \first -> do
         refusal folder schema options `shouldReturn` Just (LockHeld (folder </> "writer.lock"))
