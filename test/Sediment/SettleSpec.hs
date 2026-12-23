@@ -10,12 +10,16 @@
 -- before reads the same throughout. A damaged file: the fold or the join
 -- that would read it fails, names it and changes nothing, also once a good
 -- file is at its path. Test 4: a join gives each key its base and recent
--- values combined, and drops the keys that are gone.
+-- values combined, and drops the keys that are gone. Threads that read
+-- while the folder changes: each view gives the reads of the model of its
+-- step for as long as it is held.
 module Sediment.SettleSpec (spec) where
 
 import Control.Concurrent (ThreadId, forkIO, getNumCapabilities)
-import Control.Concurrent.Async (forConcurrently)
+import Control.Concurrent.Async (concurrently_, forConcurrently, forConcurrently_, replicateConcurrently_)
 import Control.Concurrent.MVar
+import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
+import Control.Concurrent.STM qualified as STM
 import Control.Exception (Exception, SomeException, throwIO, try)
 import Control.Monad (forM, forM_, unless, when)
 import Data.ByteString (ByteString)
@@ -25,6 +29,7 @@ import Data.List (isSuffixOf)
 import Data.List qualified as List
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust, listToMaybe)
 import Data.Word (Word64, Word8)
 import GHC.Conc (BlockReason (..), ThreadStatus (..), threadStatus)
 import Sediment.Backoff (waitFor)
@@ -296,6 +301,76 @@ spec = do
           find view (tablesOf sediment).last "\0\0" `shouldReturn` Nothing
           find view (tablesOf sediment).acts "\0\1" `shouldReturn` Just "Sz"
 
+  describe "reads while the folder changes" $
+    modifyMaxSuccess (const 5) $
+      prop "are those of the model at the step of the view, at once and after more changes" $
+        forAll (choose (8, 12) >>= \n -> vectorOf n ((,) <$> choose (0, 3) <*> vectorOf 4 genRaw)) $
+          ioProperty . readsDuring . changesOf
+
+-- * Reads while the folder changes
+
+-- | One change of a folder.
+data Change = Pushes Step | RollsBackTo StepId
+
+-- | The changes of turns, each with the model after it. A turn goes back
+-- at most so many steps and pushes one more than that, of a branch of its
+-- own. So each step has an id of its own; and the chain is longer after
+-- each turn, so no fold passes the step that a later turn goes back to.
+changesOf :: [(Int, [Raw])] -> [(Change, Model)]
+changesOf = go [] . zip [1 ..]
+  where
+    go _ [] = []
+    go steps ((branch, (back, raws)) : rest) =
+      let depth = min back (max 0 (length steps - 1))
+          kept = take (length steps - depth) steps
+          new = validSteps branch (modelOf kept) (take (depth + 1) raws)
+       in [(RollsBackTo newest.id, modelOf kept) | depth > 0, newest <- take 1 (reverse kept)]
+            <> [(Pushes step, modelOf (kept <> take n new)) | (n, step) <- zip [1 ..] new]
+            <> go (kept <> new) rest
+
+-- | Makes changes while one thread keeps the folder up, with folds and
+-- joins, and three take views. Of each view two threads at once compare
+-- every read with the model at its step, and again when the folder has
+-- changed since. Each change waits until a reader has compared a view
+-- that has the change before it, and until the upkeep after the change
+-- before that one has ended.
+readsDuring :: [(Change, Model)] -> IO ()
+readsDuring changes = withFolder $ \folder -> withOpen folder schema options {joinAbove = 0} $ \sediment -> do
+  -- The number of the newest change; of the newest that a compared view
+  -- has; and of the newest before the last upkeep that ended
+  published <- newTVarIO 0
+  compared <- newTVarIO 0
+  upkept <- newTVarIO 0
+  let newest = length changes
+      wanted = [(fmap (.id) (listToMaybe (reverse model.steps)), modelReads model) | model <- emptyModel : map snd changes]
+      later n = atomically (readTVar published >>= STM.check . (> n))
+      writer = forM_ (zip [1 ..] changes) $ \(n, (change, _)) -> do
+        atomically $ do
+          readTVar compared >>= STM.check . (>= n - 1)
+          readTVar upkept >>= STM.check . (>= n - 2)
+        case change of
+          Pushes step -> pushed sediment step >>= release
+          RollsBackTo target -> rolledBack sediment target >>= release
+        atomically (writeTVar published n)
+      upkeep = do
+        n <- readTVarIO published
+        untilIdle (maintain sediment) >>= either (expectationFailure . show) (const (pure ()))
+        atomically (writeTVar upkept n)
+        unless (n == newest) (later n >> upkeep)
+      reader = do
+        n <- readTVarIO published
+        withCurrent sediment $ \view -> do
+          compareTwice view
+          atomically (modifyTVar' compared (max n))
+          unless (n == newest) (later n)
+          compareTwice view
+        unless (n == newest) reader
+      compareTwice view = forConcurrently_ [1, 2 :: Int] $ \_ -> do
+        seen <- observe sediment view
+        fmap (`differenceOf` seen) (List.lookup (viewStep view) wanted) `shouldBe` Just Nothing
+  concurrently_ writer (concurrently_ upkeep (replicateConcurrently_ 3 reader))
+  settled sediment >>= (`shouldSatisfy` isJust)
+
 -- * Steps
 
 -- | What a step holds, before the model gives it a height and the slots
@@ -467,13 +542,15 @@ readsAre sediment model = withCurrent sediment $ \view -> firstDifference model 
 
 -- | The first read of a view that differs from the model's.
 firstDifference :: Model -> [(String, String)] -> Maybe ((String, String), (String, String))
-firstDifference model seen = case [(w, s) | (w, s) <- zip wanted seen, w /= s] of
+firstDifference = differenceOf . modelReads
+
+-- | The first of some reads that differs from the one wanted.
+differenceOf :: [(String, String)] -> [(String, String)] -> Maybe ((String, String), (String, String))
+differenceOf wanted seen = case [(w, s) | (w, s) <- zip wanted seen, w /= s] of
   difference : _ -> Just difference
   []
     | length wanted /= length seen -> Just (("reads", show (length wanted)), ("reads", show (length seen)))
     | otherwise -> Nothing
-  where
-    wanted = modelReads model
 
 -- | Maintains until nothing is due: what each call did.
 untilIdle :: IO (Either FoldFailure Maintained) -> IO (Either FoldFailure [Maintained])
