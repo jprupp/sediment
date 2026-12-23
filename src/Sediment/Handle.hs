@@ -162,7 +162,7 @@ where
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
 import Control.Concurrent.STM (STM, TVar, atomically, newTVar, newTVarIO, readTVar, readTVarIO, throwSTM, writeTVar)
 import Control.Exception (IOException, bracket, finally, mask, mask_, onException, throwIO, try)
-import Control.Monad (forM, forM_, unless, when)
+import Control.Monad (foldM, forM, forM_, unless, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
@@ -180,6 +180,7 @@ import Sediment.File (Expected (..), File (..), openPart)
 import Sediment.Fold (removeUnnamed)
 import Sediment.HashIndex (HashIndex (..), HashLayout (..), KeyCut (..), buildIndex, directoryBytes, indexSize, layoutFor, loadDirectory)
 import Sediment.HashIndex qualified as HashIndex
+import Sediment.Key (compareAt, soughtKey)
 import Sediment.Lock qualified as Lock
 import Sediment.Manifest (FileName, fileName, fileNameText)
 import Sediment.Manifest qualified as Lines
@@ -725,14 +726,18 @@ valuesIn keySize run key = case blockOf run.keys key of
     bytes <- run.file.range block.offset block.size
     either (throwIO . userError . ("Sediment: a run: " <>)) pure (walk bytes 0)
   where
+    sought = soughtKey key
+    -- Only a record of the key is taken apart, or one that is not whole,
+    -- for the reason
     walk bytes at
       | at >= BS.length bytes = Right []
+      | size > 0 && at + size <= BS.length bytes && order == LT = walk bytes (at + size)
       | otherwise = do
-          (other, value, size) <- runRecordAt keySize bytes at
-          case compare other key of
-            LT -> walk bytes (at + size)
-            EQ -> (value :) <$> walk bytes (at + size)
-            GT -> Right []
+          (_, value, _) <- runRecordAt keySize bytes at
+          if order == EQ then (value :) <$> walk bytes (at + size) else Right []
+      where
+        size = runRecordSize keySize bytes at
+        order = compareAt keySize bytes at sought
 
 -- | The keys of a run from a key up, in key order, each with its value
 -- as 'find' gives it; keys that are gone are left out. The answer is a
@@ -746,56 +751,82 @@ range view table from = do
   rest <- newIORef (Recent.range view.layer table.name from)
   let fromLayer = do
         readIORef rest >>= \case
-          [] -> pure Nothing
-          pair : more -> writeIORef rest more >> pure (Just pair)
+          [] -> pure End
+          (key, value) : more -> writeIORef rest more >> pure (Row key value)
   sources <- mapM source (tiers <> [fromLayer])
   let next = do
         checkHeld view
-        heads <- mapM (\(headOf, _) -> readIORef headOf) sources
-        case [key | Just (key, _) <- heads] of
-          [] -> pure Nothing
-          keys -> do
-            let key = minimum keys
-            values <- concat <$> mapM (taking key) sources
+        foldM least End sources >>= \case
+          End -> pure Nothing
+          Row key _ -> do
+            values <- taken key sources
             maybe next (\value -> pure (Just (key, value))) (combined table key values)
   pure next
   where
     source pull = pull >>= newIORef >>= \headOf -> pure (headOf, pull)
-    taking key (headOf, pull) =
+    -- the row of the lowest key at the heads of the sources
+    least lowest (headOf, _) = do
+      row <- readIORef headOf
+      pure $ case (lowest, row) of
+        (Row key _, Row other _) | key <= other -> lowest
+        (_, End) -> lowest
+        _ -> row
+    -- the values of a key at the heads of the sources, in their order
+    taken _ [] = pure []
+    taken key sources@((headOf, pull) : others) =
       readIORef headOf >>= \case
-        Just (other, value) | other == key -> do
+        Row other value | other == key -> do
           pull >>= writeIORef headOf
-          (value :) <$> taking key (headOf, pull)
-        _ -> pure []
+          (value :) <$> taken key sources
+        _ -> taken key others
+
+-- | The next record of a source of a range: its key and its value.
+data Row = Row !ByteString !ByteString | End
+
+-- | What a cursor has read of a tier: the place in the file of the first
+-- byte of the buffer, the offset in it of the next record, and the buffer.
+data Cursor = Cursor !Int !Int !ByteString
 
 -- | The records of a tier from the first key not below a key, one by
 -- one: a pull.
-fileCursor :: Int -> ByteString -> RunFile -> IO (IO (Maybe (ByteString, ByteString)))
+fileCursor :: Int -> ByteString -> RunFile -> IO (IO Row)
 fileCursor keySize from run = do
-  -- The place of the first byte of the buffer, and the buffer
-  state <- newIORef (maybe 0 (\block -> block.offset) (blockOf run.keys from), BS.empty)
-  let next = do
-        (at, buffer) <- readIORef state
-        if at >= end
-          then pure Nothing
-          else do
-            headed <- filled at buffer (keySize + 10)
-            let size = runRecordSize keySize headed 0
-            whole <- filled at headed size
-            case runRecordAt keySize whole 0 of
-              Left why -> throwIO (userError ("Sediment: a run: " <> why))
-              Right (key, value, used) -> do
-                writeIORef state (at + used, BS.drop used whole)
-                if key < from then next else pure (Just (key, value))
+  state <- newIORef (Cursor (maybe 0 (\block -> block.offset) (blockOf run.keys from)) 0 BS.empty)
+  let -- The records below the key are passed over once, before the first
+      seek = do
+        cursor@(Cursor at offset buffer) <- readIORef state >>= whole
+        writeIORef state cursor
+        let size = runRecordSize keySize buffer offset
+        -- one that is not whole stays, for its reader to refuse
+        when (size > 0 && offset + size <= BS.length buffer && compareAt keySize buffer offset sought == LT) $
+          writeIORef state (Cursor at (offset + size) buffer) >> seek
+      next = do
+        Cursor at offset buffer <- readIORef state >>= whole
+        if at + offset >= end
+          then pure End
+          else case runRecordAt keySize buffer offset of
+            Left why -> throwIO (userError ("Sediment: a run: " <> why))
+            Right (key, value, used) -> do
+              writeIORef state (Cursor at (offset + used) buffer)
+              pure (Row key value)
+  seek
   pure next
   where
     end = keysEnd run.keys
-    -- The buffer with at least so many bytes, or up to the end of the file
-    filled at buffer wanted
-      | BS.length buffer >= wanted || at + BS.length buffer >= end = pure buffer
+    sought = soughtKey from
+    -- The cursor with its next record whole, if the file has it
+    whole cursor = do
+      headed@(Cursor _ offset buffer) <- filled (keySize + 10) cursor
+      filled (runRecordSize keySize buffer offset) headed
+    -- The cursor with at least so many bytes from its next record on, or
+    -- up to the end of the file
+    filled wanted cursor@(Cursor at offset buffer)
+      | held >= wanted || at + BS.length buffer >= end = pure cursor
       | otherwise = do
-          more <- run.file.range (at + BS.length buffer) (max 16384 (wanted - BS.length buffer))
-          if BS.null more then pure buffer else filled at (buffer <> more) wanted
+          more <- run.file.range (at + BS.length buffer) (max 16384 (wanted - held))
+          if BS.null more then pure cursor else filled wanted (Cursor (at + offset) 0 (BS.drop offset buffer <> more))
+      where
+        held = BS.length buffer - offset
 
 -- | The newest value of a tag: of the layer's steps, or the manifest's.
 tag :: View -> ByteString -> Maybe ByteString

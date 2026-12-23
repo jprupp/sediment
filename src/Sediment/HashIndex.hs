@@ -397,16 +397,22 @@ candidates index key = case cutKey index.directory.layout key of
 
 -- | The payloads of the records of a bucket whose fingerprint is the one
 -- given. The records are in the order of their fingerprints, so the walk
--- stops past it. The fingerprints are compared as bytes, the most
--- significant first: the same order as their numbers.
+-- stops past it. The bytes of a fingerprint are its number, the most
+-- significant first.
 candidatesIn :: HashLayout -> ByteString -> Word64 -> [ByteString]
 candidatesIn layout bytes fingerprint = go 0
   where
     size = storedSize layout
-    wanted = BS.pack [fromIntegral (fingerprint `shiftR` (8 * (layout.fingerprintSize - 1 - b))) | b <- [0 .. layout.fingerprintSize - 1]]
+    -- the fingerprint of the record at a place that is inside the bytes
+    numberAt at = part 0 0
+      where
+        part :: Int -> Word64 -> Word64
+        part b number
+          | b >= layout.fingerprintSize = number
+          | otherwise = part (b + 1) (number `shiftL` 8 .|. fromIntegral (unsafeIndex bytes (at + b)))
     go at
       | at + size > BS.length bytes = []
-      | otherwise = case compare (BS.take layout.fingerprintSize (BS.drop at bytes)) wanted of
+      | otherwise = case compare (numberAt at) fingerprint of
           LT -> go (at + size)
           EQ -> BS.take layout.payloadSize (BS.drop (at + layout.fingerprintSize) bytes) : go (at + size)
           GT -> []

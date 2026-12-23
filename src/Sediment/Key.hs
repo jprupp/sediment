@@ -14,9 +14,10 @@
 -- one number from the record. Only when these are equal are the bytes
 -- after them compared.
 module Sediment.Key
-  ( SoughtKey,
+  ( SoughtKey (..),
     soughtKey,
     compareAt,
+    word64At,
   )
 where
 

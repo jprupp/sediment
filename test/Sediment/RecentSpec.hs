@@ -31,6 +31,18 @@ spec = do
       prop "gives the reads of the model after any push, rollback and take-oldest" $
         forAll (choose (150, 250) >>= \n -> vectorOf n genOp) $ \ops ->
           either (\why -> counterexample why False) (const (property True)) (runOps (layer startFloor) (Model {below = startFloor, above = []}) (zip [1 :: Int ..] ops))
+  describe "many long keys" $
+    prop "are found, and read in order, as in a map, spread or in clusters" $
+      forAll (vectorOf 5 (choose (0, 300) >>= flip vectorOf longKey)) $ \stepKeys ->
+        forAll (vectorOf 50 (oneof [longKey, BS.take 7 <$> longKey, pure "", elements (BS.replicate 10 255 : concat stepKeys)])) $ \sought ->
+          let put (height, keys) = (plainStep height) {records = [("long", Map.toList (Map.fromList [(key, BC.pack (show height)) | key <- keys]))]}
+              layered = pushAll (longLayer startFloor) (map put (zip [10 ..] stepKeys))
+              model = Map.fromList [(key, BC.pack (show height)) | (height, keys) <- zip [10 :: Int ..] stepKeys, key <- keys]
+           in conjoin
+                [ conjoin [Recent.find layered "long" key === Map.lookup key model | key <- sought, BS.length key == 10],
+                  conjoin [take 5 (Recent.range layered "long" key) === take 5 (Map.toAscList (Map.dropWhileAntitone (< key) model)) | key <- sought],
+                  Recent.range layered "long" "" === Map.toAscList model
+                ]
   describe "segments" $ do
     it "merges the two newest of equal size" $
       map Recent.segmentSizes (scanSteps (layer startFloor) (map plainStep [10 .. 17]))
@@ -197,6 +209,21 @@ startFloor =
 
 layer :: Floor -> Recent
 layer = either error id . Recent.empty schema
+
+-- | A layer whose schema has one more run, of keys of 10 bytes.
+longLayer :: Floor -> Recent
+longLayer = either error id . Recent.empty schema {runs = RunSpec {name = "long", keySize = 10, combine = \_ _ newer -> newer} : schema.runs}
+
+-- | Keys of 10 bytes: any, or in clusters that share their first 8 bytes
+-- or all but one of them.
+longKey :: Gen ByteString
+longKey =
+  BS.pack
+    <$> oneof
+      [ vectorOf 10 arbitrary,
+        (\a b -> [a] <> replicate 7 1 <> [b, 0]) <$> elements [0, 7, 255] <*> arbitrary,
+        (\a -> replicate 7 9 <> [a, 0, 0]) <$> arbitrary
+      ]
 
 hashOf :: Word8 -> Word32 -> ByteString
 hashOf branch height = BS.pack [branch, fromIntegral height, fromIntegral (height `div` 256)]

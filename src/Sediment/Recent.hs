@@ -87,7 +87,7 @@ module Sediment.Recent
 where
 
 import Control.Monad (forM, forM_, unless, when)
-import Data.Bits (shiftL, (.|.))
+import Data.Bits (shiftL, shiftR, (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Builder (byteString, toLazyByteString, word32BE, word64BE)
@@ -100,6 +100,7 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (mapMaybe, maybeToList)
 import Data.Vector.Storable qualified as VS
 import Data.Word (Word32, Word64)
+import Sediment.Key (SoughtKey (..), compareAt, soughtKey, word64At)
 import Sediment.Schema
 import Sediment.Slots (SlotShape (recordSize), emptyStamp, slotShape, stampOf)
 
@@ -121,8 +122,28 @@ data Recent = Recent
   { shape :: !Shape,
     below :: !Floor,
     -- | newest first
-    segments :: ![Segment]
+    segments :: ![Segment],
+    -- | the keyed records of the segments by the name of their table, so
+    -- that a read looks its name up once, not once for each segment
+    tables :: !Tables
   }
+
+-- | The tables with a record of each slots table, index and run, newest
+-- first. Every map has every name of its kind.
+data Tables = Tables
+  { fills :: !(Map Name [Table]),
+    entries :: !(Map Name [Table]),
+    records :: !(Map Name [Table])
+  }
+
+-- | A layer of these segments, newest first, on this floor.
+layerOf :: Shape -> Floor -> [Segment] -> Recent
+layerOf shape below segments = Recent {shape, below, segments, tables = Tables {fills, entries, records}}
+  where
+    fills = Map.mapWithKey (\name _ -> filled "slots table" name (map (.fills) segments)) shape.slots
+    entries = Map.mapWithKey (\name _ -> filled "index" name (map (.entries) segments)) shape.indexes
+    records = Map.mapWithKey (\name _ -> filled "run" name (map (.records) segments)) shape.runs
+    filled what name = filter ((> 0) . tableSize) . map (\kind -> known what kind name)
 
 -- | The sizes of the schema, by name.
 data Shape = Shape
@@ -175,7 +196,24 @@ data Table = Table
   { keySize :: !Int,
     bytes :: !ByteString,
     -- | where each record ends
-    ends :: !(VS.Vector Int)
+    ends :: !(VS.Vector Int),
+    -- | none for few records, or keys of less than 8 bytes: a search looks
+    -- at them all
+    index :: !(Maybe Buckets)
+  }
+
+-- | Where to look for a key in a table: the span from the first 8 bytes of
+-- its first key to those of its last, as numbers, cut into equal buckets,
+-- two to four records in each when the keys are spread evenly, as hashed
+-- keys are. Two bytes or less for each record.
+data Buckets = Buckets
+  { first :: !Word64,
+    final :: !Word64,
+    -- | a bucket is 2 to this power wide
+    width :: !Int,
+    -- | the rank of the first record in each bucket or after it, then the
+    -- count of records
+    ranks :: !(VS.Vector Word32)
   }
 
 -- | A record of a table: slices of its bytes.
@@ -196,7 +234,7 @@ empty schema below = do
   sameNames "counts of arrays" shape.arrays below.counts
   sameNames "counts of slots" shape.slots below.slotCounts
   sameNames "bounds of slots" shape.slots below.bounds
-  pure Recent {shape, below, segments = []}
+  pure (layerOf shape below [])
   where
     sameNames :: String -> Map Name a -> Map Name b -> Either String ()
     sameNames what wanted given =
@@ -289,7 +327,7 @@ push step recent = do
         Nothing -> 0
   when (step.id.height /= expected) $ Left (NotNext expected step.id)
   segment <- either (Left . Malformed) Right (stepSegment recent step)
-  pure recent {segments = settle (segment : recent.segments)}
+  pure (layerOf recent.shape recent.below (settle (segment : recent.segments)))
 
 -- | Merges the two newest segments while the newer covers at least as
 -- many steps as the older.
@@ -435,11 +473,11 @@ data RollbackFailure
 rollback :: StepId -> Recent -> Either RollbackFailure Recent
 rollback target recent = case stepAt target.height recent of
   Just stepId
-    | stepId == target -> Right recent {segments = dropAbove recent.shape target.height recent.segments}
+    | stepId == target -> Right (layerOf recent.shape recent.below (dropAbove recent.shape target.height recent.segments))
     | otherwise -> Left (NotHeld target)
   Nothing -> case recent.below.step of
     Just settled
-      | settled == target -> Right recent {segments = []}
+      | settled == target -> Right (layerOf recent.shape recent.below [])
       | target.height < settled.height -> Left (TooDeep settled target)
     _ -> Left (NotHeld target)
 
@@ -496,7 +534,7 @@ takeOldest count recent
           pieces = map (splitSegment recent.shape cut) (reverse recent.segments)
       lowers <- NE.nonEmpty (mapMaybe fst pieces)
       let taken = takenOf recent (List.foldl' mergeSegments (NE.head lowers) (NE.tail lowers))
-      pure (taken, recent {below = taken.to, segments = reverse (mapMaybe snd pieces)})
+      pure (taken, layerOf recent.shape taken.to (reverse (mapMaybe snd pieces)))
 
 takenOf :: Recent -> Segment -> Taken
 takenOf recent segment =
@@ -571,27 +609,28 @@ data SlotRead
 
 -- | A slot, by its number.
 slot :: Recent -> Name -> Word64 -> SlotRead
-slot recent name n
-  | n >= slotCount recent name = Beyond
-  | otherwise = case concatMap newest recent.segments of
-      bytes : _ -> Filled bytes
-      []
-        | n < known "slots table" recent.below.slotCounts name -> InFiles
-        | otherwise -> Unfilled
+slot recent name n = case mapMaybe newest (known "slots table" recent.tables.fills name) of
+  bytes : _ -> Filled bytes
+  []
+    | n < known "slots table" recent.below.slotCounts name -> InFiles
+    | n < slotCount recent name -> Unfilled
+    | otherwise -> Beyond
   where
-    key = word64Bytes n
-    newest segment = take 1 (reverse (map (.value) (keyRecords (known "slots table" segment.fills name) key)))
+    sought = soughtKey (word64Bytes n)
+    newest table = case keyValues table sought of
+      [] -> Nothing
+      values -> Just (last values)
 
 -- | The payloads of a key of an index in the layer, oldest first.
 candidates :: Recent -> Name -> ByteString -> [ByteString]
-candidates recent name key = concatMap (\segment -> map (.value) (keyRecords (known "index" segment.entries name) key)) (reverse recent.segments)
+candidates recent name key = valuesOf (known "index" recent.tables.entries name) key
 
 -- | The value of a key of a run in the layer: its records combined,
 -- older first. 'Nothing' when the layer has no record of the key; an
 -- empty value when the layer deleted it. The handle combines it over
 -- the value in the files.
 find :: Recent -> Name -> ByteString -> Maybe ByteString
-find recent name key = case concatMap (\segment -> map (.value) (keyRecords (known "run" segment.records name) key)) (reverse recent.segments) of
+find recent name key = case valuesOf (known "run" recent.tables.records name) key of
   [] -> Nothing
   value : values -> Just (List.foldl' ((runOf recent name).combine key) value values)
 
@@ -601,7 +640,9 @@ find recent name key = case concatMap (\segment -> map (.value) (keyRecords (kno
 range :: Recent -> Name -> ByteString -> [(ByteString, ByteString)]
 range recent name key =
   combineGroups (runOf recent name).combine $
-    List.foldl' mergeRecs [] [recordsFrom table (lowerBound table key) | segment <- reverse recent.segments, let table = known "run" segment.records name]
+    List.foldl' mergeRecs [] [recordsFrom table (lowerBound table sought) | table <- reverse (known "run" recent.tables.records name)]
+  where
+    sought = soughtKey key
 
 -- | The newest value of a tag in the layer.
 tag :: Recent -> ByteString -> Maybe ByteString
@@ -625,26 +666,50 @@ sortedTable keySize = tableOf keySize . List.sortOn (.key)
 
 -- | A table of records already in order.
 tableOf :: Int -> [Rec] -> Table
-tableOf keySize recs =
-  Table
-    { keySize,
-      bytes = BL.toStrict (toLazyByteString (foldMap encode recs)),
-      ends = VS.fromList (drop 1 (List.scanl' (+) 0 (map recordSize recs)))
-    }
+tableOf keySize recs = table
   where
+    -- its index is made from its other fields
+    table = plain {index = bucketsOf plain}
+    plain =
+      Table
+        { keySize,
+          bytes = BL.toStrict (toLazyByteString (foldMap encode recs)),
+          ends = VS.fromList (drop 1 (List.scanl' (+) 0 (map recordSize recs))),
+          index = Nothing
+        }
     encode r = byteString r.key <> word32BE r.height <> byteString r.value
     recordSize r = BS.length r.key + 4 + BS.length r.value
+
+bucketsOf :: Table -> Maybe Buckets
+bucketsOf table
+  | table.keySize < 8 || size < 16 = Nothing
+  | otherwise = Just Buckets {first, final, width, ranks}
+  where
+    size = tableSize table
+    startOf i = word64At table.bytes (recordStart table i)
+    first = startOf 0
+    final = startOf (size - 1)
+    -- the narrowest that gives one bucket for two records or more
+    width = until (\w -> (final - first) `shiftR` w < fromIntegral (size `div` 2)) (+ 1) 0
+    count = fromIntegral ((final - first) `shiftR` width) + 1
+    ranks = VS.snoc (VS.unfoldrExactN count next (0, 0)) (fromIntegral size)
+    next (bucket, rank) =
+      let from = reach bucket rank
+       in (fromIntegral from, (bucket + 1, from))
+    reach :: Word64 -> Int -> Int
+    reach bucket i
+      | i < size && (startOf i - first) `shiftR` width < bucket = reach bucket (i + 1)
+      | otherwise = i
 
 tableSize :: Table -> Int
 tableSize table = VS.length table.ends
 
+-- | Where a record starts. Its rank is below 'tableSize', as in every search
+-- here.
 recordStart :: Table -> Int -> Int
 recordStart table i
   | i == 0 = 0
-  | otherwise = table.ends VS.! (i - 1)
-
-keyAt :: Table -> Int -> ByteString
-keyAt table i = BS.take table.keySize (BS.drop (recordStart table i) table.bytes)
+  | otherwise = VS.unsafeIndex table.ends (i - 1)
 
 recordAt :: Table -> Int -> Rec
 recordAt table i =
@@ -657,13 +722,22 @@ recordAt table i =
     start = recordStart table i
     raw = BS.take (table.ends VS.! i - start) (BS.drop start table.bytes)
 
--- | The rank of the first record whose key is not below the bytes.
-lowerBound :: Table -> ByteString -> Int
-lowerBound table key = go 0 (tableSize table)
+-- | The rank of the first record whose key is not below the one sought.
+lowerBound :: Table -> SoughtKey -> Int
+lowerBound table sought = case table.index of
+  Just Buckets {first, final, width, ranks}
+    | long && sought.start < first -> 0
+    | long && sought.start > final -> tableSize table
+    | long -> go (rankAt ranks bucket) (rankAt ranks (bucket + 1))
+    where
+      bucket = fromIntegral ((sought.start - first) `shiftR` width)
+  _ -> go 0 (tableSize table)
   where
+    long = BS.length sought.bytes >= 8
+    rankAt ranks bucket = fromIntegral (VS.unsafeIndex ranks bucket)
     go low high
       | low >= high = low
-      | keyAt table middle < key = go (middle + 1) high
+      | compareAt table.keySize table.bytes (recordStart table middle) sought == LT = go (middle + 1) high
       | otherwise = go low middle
       where
         middle = (low + high) `div` 2
@@ -674,8 +748,19 @@ recordsFrom table rank = map (recordAt table) [rank .. tableSize table - 1]
 allRecords :: Table -> [Rec]
 allRecords table = recordsFrom table 0
 
-keyRecords :: Table -> ByteString -> [Rec]
-keyRecords table key = takeWhile (\r -> r.key == key) (recordsFrom table (lowerBound table key))
+-- | The values of a key in tables given newest first, oldest first.
+valuesOf :: [Table] -> ByteString -> [ByteString]
+valuesOf tables key = List.foldl' (\newer table -> keyValues table sought <> newer) [] tables
+  where
+    sought = soughtKey key
+
+-- | The values of a key in a table, oldest first.
+keyValues :: Table -> SoughtKey -> [ByteString]
+keyValues table sought = go (lowerBound table sought)
+  where
+    go i
+      | i < tableSize table && compareAt table.keySize table.bytes (recordStart table i) sought == EQ = (recordAt table i).value : go (i + 1)
+      | otherwise = []
 
 -- | Records of an older and a newer list, by key, then by step; on a tie
 -- the older first.
