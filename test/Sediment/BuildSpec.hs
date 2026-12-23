@@ -63,6 +63,13 @@ spec = do
       Right table <- loadKeys 3 (fromIntegral run.count) <$> BS.readFile (folder </> "addresses.0.keys")
       forM_ runRecords $ \(key, value) -> valueIn table runBytes key `shouldBe` Right (Just value)
       valueIn table runBytes "\0\0\1" `shouldBe` Right Nothing
+    it "writes the seed of its builder in the manifest" $ withFolder $ \temporary -> do
+      let folder = temporary </> "store"
+      inputs <- txidInputs temporary
+      builder <- buildAll folder inputs
+      Right () <- commit builder finish
+      Right manifest <- decodeManifest <$> BS.readFile (folder </> "manifest")
+      manifest.seed `shouldBe` seedOf builder
     it "writes a manifest that names exactly the files of the folder" $ withFolder $ \temporary -> do
       let folder = temporary </> "store"
       inputs <- txidInputs temporary

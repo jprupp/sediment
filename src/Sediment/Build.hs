@@ -62,6 +62,7 @@ module Sediment.Build
     BuildFailure (..),
     create,
     abandon,
+    seedOf,
 
     -- * The tables
     pathOf,
@@ -211,6 +212,12 @@ create folder schema = case checkSchema schema of
             seed <- newSeed
             state <- newMVar State {runsBegun = Map.empty, indexesBegun = Map.empty, failures = [], finished = False}
             pure (Right Builder {folder, schema, seed, lock, state})
+
+-- | The seed of the build: the one that 'commit' writes in the manifest,
+-- and that keys its seeded indexes. A caller that keys records of its own
+-- (such as an address key of the store) uses this seed, not one of its own.
+seedOf :: Builder -> Seed
+seedOf builder = builder.seed
 
 -- | Ends a build with no manifest, and lets the lock go: for a build
 -- that stops. The files stay: the caller deletes them before the next
