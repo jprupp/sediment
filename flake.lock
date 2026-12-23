@@ -3,17 +3,17 @@
     "bytewise": {
       "flake": false,
       "locked": {
-        "lastModified": 1797977779,
-        "narHash": "sha256-1lSJmI7HpbU1JhZO7m3V1BvMb4alX9b5Na4A9RqHpXA=",
+        "lastModified": 1798048950,
+        "narHash": "sha256-8urDeu5g9jbhrbAqSBQShzEYzufFCj4TnJstYGGdx28=",
         "owner": "jprupp",
         "repo": "bytewise",
-        "rev": "23be95351e6ea19a3ef651266c88c7c7e7a04fe8",
+        "rev": "fe45fa16a74f89222ec010f3986bed4ff486966f",
         "type": "github"
       },
       "original": {
         "owner": "jprupp",
         "repo": "bytewise",
-        "rev": "23be95351e6ea19a3ef651266c88c7c7e7a04fe8",
+        "rev": "fe45fa16a74f89222ec010f3986bed4ff486966f",
         "type": "github"
       }
     },
@@ -42,11 +42,11 @@
     },
     "tools": {
       "locked": {
-        "lastModified": 1797895567,
-        "narHash": "sha256-dG0a9Q0e7AeLiHKSkpBfKokJcVjSppd+R3Vj7dpJ9Gg=",
+        "lastModified": 1798057214,
+        "narHash": "sha256-FXRYD4U7a1L3AofuYWP9552W7J26MjTrtn6jBmK7XWQ=",
         "owner": "jprupp",
         "repo": "tools",
-        "rev": "663145a8ada6aab13d725c4d79346aaedd32e047",
+        "rev": "c1544ffb3c62984b6c5947d30e7d7827aa87c3e0",
         "type": "github"
       },
       "original": {

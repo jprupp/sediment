@@ -8,6 +8,11 @@ and this project adheres to the
 
 ## [Unreleased]
 
+### Fixed
+
+- A run in writing no longer keeps about a byte of memory for each byte
+  written: a run of 400 MB held 396 MiB, and now 4.
+
 ### Added
 
 - Checksums: the manifest is version 3. Each file that is never changed once

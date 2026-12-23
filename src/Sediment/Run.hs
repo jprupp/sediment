@@ -276,10 +276,13 @@ addRecord key size filling
     startBlock at = let !own = BS.copy key in pack filling {blockStart = at, loose = filling.loose <> entry own at, looseCount = filling.looseCount + 1}
 
 -- | Packs the loose entries when there are enough of them.
+-- The pack is made at once: until then its entries hold the copies of
+-- their keys, and each small copy keeps a whole 4 KiB block of pinned
+-- memory, which is about a byte for each byte of the file.
 pack :: Filling -> Filling
 pack filling
   | filling.looseCount < packed = filling
-  | otherwise = filling {packs = run filling.loose : filling.packs, loose = mempty, looseCount = 0}
+  | otherwise = let !done = run filling.loose in filling {packs = done : filling.packs, loose = mempty, looseCount = 0}
 
 -- | How many entries a pack has.
 packed :: Int
