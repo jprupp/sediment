@@ -46,7 +46,7 @@ import Data.Word (Word64, Word8, byteSwap64)
 import Foreign.Ptr (castPtr)
 import Foreign.Storable (poke)
 import GHC.ByteOrder (ByteOrder (..), targetByteOrder)
-import Sediment.Key (word64At)
+import Sediment.Key.Unchecked (word64At)
 import System.IO (IOMode (ReadMode), withBinaryFile)
 
 -- | The key of the hash: 16 bytes. Its 'Show' hides them, so that a log

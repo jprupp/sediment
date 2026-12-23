@@ -34,7 +34,7 @@ spec = do
   describe "many long keys" $
     prop "are found, and read in order, as in a map, spread or in clusters" $
       forAll (vectorOf 5 (choose (0, 300) >>= flip vectorOf longKey)) $ \stepKeys ->
-        forAll (vectorOf 50 (oneof [longKey, BS.take 7 <$> longKey, pure "", elements (BS.replicate 10 255 : concat stepKeys)])) $ \sought ->
+        forAll (vectorOf 50 (oneof [longKey, BS.take <$> elements [7, 8, 9] <*> longKey, (<> "\0") <$> longKey, pure "", elements (BS.replicate 10 255 : concat stepKeys)])) $ \sought ->
           let put (height, keys) = (plainStep height) {records = [("long", Map.toList (Map.fromList [(key, BC.pack (show height)) | key <- keys]))]}
               layered = pushAll (longLayer startFloor) (map put (zip [10 ..] stepKeys))
               model = Map.fromList [(key, BC.pack (show height)) | (height, keys) <- zip [10 :: Int ..] stepKeys, key <- keys]
@@ -43,6 +43,47 @@ spec = do
                   conjoin [take 5 (Recent.range layered "long" key) === take 5 (Map.toAscList (Map.dropWhileAntitone (< key) model)) | key <- sought],
                   Recent.range layered "long" "" === Map.toAscList model
                 ]
+  describe "tables of long keys, small and with repeats" $
+    modifyMaxSuccess (const 40) . prop "read as lists of their records, also after a rollback and a take-oldest" $
+      forAll genLongSteps $ \steps ->
+        forAll (vectorOf 5 longKey) $ \others ->
+          let layered = pushAll (longLayer startFloor) (map longStep steps)
+              held = List.nub (concatMap (map fst . (.pairs)) steps)
+              -- keys to look for, and starts of a range of other sizes
+              keys = held <> others
+              starts = "" : keys <> concat [[BS.take 7 key, BS.take 8 key, BS.take 9 key, key <> "\0"] | key <- keys]
+              reads' what recent kept slotsBelow =
+                let joined = joinedOf kept
+                    rowsFrom from = Map.toAscList (Map.dropWhileAntitone (< from) joined)
+                    slotOfModel n = case [longFill step n | step <- reverse kept, n `elem` step.filled] of
+                      bytes : _ -> Filled bytes
+                      []
+                        | n < slotsBelow -> InFiles
+                        | n < 45 -> Unfilled
+                        | otherwise -> Beyond
+                 in counterexample what $
+                      conjoin
+                        [ conjoin [Recent.find recent "joined" key === Map.lookup key joined | key <- starts],
+                          conjoin [take 5 (Recent.range recent "joined" from) === take 5 (rowsFrom from) | from <- starts],
+                          Recent.range recent "joined" "" === rowsFrom "",
+                          conjoin [Recent.candidates recent "longs" (wide key) === [value | step <- kept, (other, value) <- step.pairs, other == key] | key <- keys],
+                          conjoin [Recent.slot recent "sp" n === slotOfModel n | n <- [0 .. 46]]
+                        ]
+              back = either (error . show) id (Recent.rollback (StepId 12 (hashOf 0 12)) layered)
+              (taken, rest) = maybe (error "nothing taken") id (Recent.takeOldest 2 layered)
+           in conjoin
+                [ reads' "all the steps" layered steps 5,
+                  reads' "after the rollback" back (take 3 steps) 5,
+                  reads' "after the take-oldest" rest (drop 2 steps) 45,
+                  Map.lookup "joined" taken.records === Just (Map.toAscList (joinedOf (take 2 steps))),
+                  Map.lookup "longs" taken.entries === Just (List.sortOn fst [(wide key, value) | step <- take 2 steps, (key, value) <- step.pairs])
+                ]
+  describe "layerBytes" $
+    it "counts the records, their ends and the bucket table, which starts at 16 records" $ do
+      -- Keys whose first bytes are 0, 1, 2 and so on: a bucket for two of
+      -- them, so 16 records have 8 buckets and an end, of 4 bytes each
+      let bytesFor count = Recent.layerBytes (pushAll (longLayer startFloor) [(plainStep 10) {records = [("long", [(BS.pack (n : replicate 9 0), "") | n <- take count [0 ..]])]}])
+      map bytesFor [0, 15, 16] `shouldBe` [0, 15 * (14 + 8), 16 * (14 + 8) + 9 * 4]
   describe "segments" $ do
     it "merges the two newest of equal size" $
       map Recent.segmentSizes (scanSteps (layer startFloor) (map plainStep [10 .. 17]))
@@ -210,9 +251,66 @@ startFloor =
 layer :: Floor -> Recent
 layer = either error id . Recent.empty schema
 
--- | A layer whose schema has one more run, of keys of 10 bytes.
+-- | A layer whose schema has also two runs of keys of 10 bytes, the
+-- newer value in place of the older or after it, and an index of keys of
+-- 32 bytes.
 longLayer :: Floor -> Recent
-longLayer = either error id . Recent.empty schema {runs = RunSpec {name = "long", keySize = 10, combine = \_ _ newer -> newer} : schema.runs}
+longLayer =
+  either error id
+    . Recent.empty
+      schema
+        { indexes = IndexSpec {name = "longs", keySize = 32, fingerprint = 2, payload = 2, seeded = False} : schema.indexes,
+          runs =
+            [ RunSpec {name = "long", keySize = 10, combine = \_ _ newer -> newer},
+              RunSpec {name = "joined", keySize = 10, combine = \_ older newer -> older <> newer}
+            ]
+              <> schema.runs
+        }
+
+-- | What a step puts into the tables of long keys.
+data LongStep = LongStep
+  { height :: Word32,
+    -- | keys of 10 bytes, each with a value of 2 bytes, for the run
+    -- @joined@ and the index @longs@
+    pairs :: [(ByteString, ByteString)],
+    -- | the slots filled, each once
+    filled :: [Word64]
+  }
+  deriving (Show)
+
+-- | Five steps with few keys, so that a key often comes again, and as
+-- many records as leave a table just without its buckets, or just with.
+genLongSteps :: Gen [LongStep]
+genLongSteps = do
+  pool <- vectorOf 12 longKey
+  mapM (stepWith pool) [10 .. 14]
+  where
+    stepWith pool height = do
+      count <- elements [0, 1, 15, 16, 17, 40]
+      keys <- vectorOf count (elements pool)
+      filled <- elements [0, 15, 16, 17, 40] >>= \size -> take size <$> shuffle [0 .. 44]
+      pure LongStep {height, pairs = [(key, BS.pack [fromIntegral height, n]) | (key, n) <- zip keys [0 ..]], filled}
+
+-- | The first step grows the 5 slots to 45; each has a stamp of its own.
+longStep :: LongStep -> Step
+longStep step =
+  (plainStep step.height)
+    { grown = [("sp", if step.height == 10 then 40 else 0)],
+      fills = [("sp", [(n, longFill step n) | n <- step.filled])],
+      bounds = [("sp", fromIntegral step.height)],
+      entries = [("longs", [(wide key, value) | (key, value) <- step.pairs])],
+      records = [("joined", step.pairs)]
+    }
+
+longFill :: LongStep -> Word64 -> ByteString
+longFill step n = slotOf (fromIntegral n) (fromIntegral step.height - 1)
+
+joinedOf :: [LongStep] -> Map ByteString ByteString
+joinedOf steps = Map.fromListWith (flip (<>)) (concatMap (.pairs) steps)
+
+-- | A key of 10 bytes as one of 32.
+wide :: ByteString -> ByteString
+wide key = key <> BS.replicate 22 5
 
 -- | Keys of 10 bytes: any, or in clusters that share their first 8 bytes
 -- or all but one of them.

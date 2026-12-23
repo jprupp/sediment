@@ -397,8 +397,8 @@ candidates index key = case cutKey index.directory.layout key of
 
 -- | The payloads of the records of a bucket whose fingerprint is the one
 -- given. The records are of one size and in the order of their
--- fingerprints: a binary search finds the first. The bytes of a fingerprint are its number, the most
--- significant first.
+-- fingerprints: a binary search finds the first. The bytes of a
+-- fingerprint are its number, the most significant first.
 candidatesIn :: HashLayout -> ByteString -> Word64 -> [ByteString]
 candidatesIn layout bytes fingerprint = found (firstNotBelow 0 (BS.length bytes `quot` size))
   where

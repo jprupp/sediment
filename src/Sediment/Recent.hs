@@ -100,7 +100,8 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (mapMaybe, maybeToList)
 import Data.Vector.Storable qualified as VS
 import Data.Word (Word32, Word64)
-import Sediment.Key (SoughtKey (..), compareAt, soughtKey, word64At)
+import Sediment.Key (compareAt)
+import Sediment.Key.Unchecked (SoughtKey (..), soughtKey, word64At)
 import Sediment.Schema
 import Sediment.Slots (SlotShape (recordSize), emptyStamp, slotShape, stampOf)
 
@@ -136,9 +137,11 @@ data Tables = Tables
     records :: !(Map Name [Table])
   }
 
--- | A layer of these segments, newest first, on this floor.
+-- | A layer of these segments, newest first, on this floor. Its segments
+-- are made when it is: whoever publishes a layer evaluates it first, so
+-- that no reader pays for a merge or a bucket table.
 layerOf :: Shape -> Floor -> [Segment] -> Recent
-layerOf shape below segments = Recent {shape, below, segments, tables = Tables {fills, entries, records}}
+layerOf shape below segments = foldr seq Recent {shape, below, segments, tables = Tables {fills, entries, records}} segments
   where
     fills = Map.mapWithKey (\name _ -> filled "slots table" name (map (.fills) segments)) shape.slots
     entries = Map.mapWithKey (\name _ -> filled "index" name (map (.entries) segments)) shape.indexes
@@ -197,8 +200,8 @@ data Table = Table
     bytes :: !ByteString,
     -- | where each record ends
     ends :: !(VS.Vector Int),
-    -- | none for few records, or keys of less than 8 bytes: a search looks
-    -- at them all
+    -- | none for few records, or keys of less than 8 bytes: a search by
+    -- halves then starts from all the records
     index :: !(Maybe Buckets)
   }
 
@@ -284,14 +287,14 @@ segmentSizes :: Recent -> [Int]
 segmentSizes recent = reverse (map segmentSize recent.segments)
 
 -- | The bytes that the records of the layer take, with their tables of
--- ends.
+-- ends and of buckets.
 layerBytes :: Recent -> Int
 layerBytes recent = sum (map segmentBytes recent.segments)
   where
     segmentBytes segment =
       sum (map (\part -> BS.length part.bytes) (Map.elems segment.arrays))
         + sum (map tableBytes (Map.elems segment.fills <> Map.elems segment.entries <> Map.elems segment.records))
-    tableBytes table = BS.length table.bytes + 8 * VS.length table.ends
+    tableBytes table = BS.length table.bytes + 8 * VS.length table.ends + maybe 0 (\buckets -> 4 * VS.length buckets.ranks) table.index
 
 segmentSize :: Segment -> Int
 segmentSize segment = NE.length segment.infos
@@ -683,7 +686,7 @@ tableOf keySize recs = table
 bucketsOf :: Table -> Maybe Buckets
 bucketsOf table
   | table.keySize < 8 || size < 16 = Nothing
-  | otherwise = Just Buckets {first, final, width, ranks}
+  | otherwise = Just $! Buckets {first, final, width, ranks}
   where
     size = tableSize table
     startOf i = word64At table.bytes (recordStart table i)

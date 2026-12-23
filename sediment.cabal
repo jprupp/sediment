@@ -68,9 +68,10 @@ library
       Sediment.Slots
       Sediment.Sort
       Sediment.Tasks
+      Sediment.Verify
       Sediment.Vlq
   other-modules:
-      Paths_sediment
+      Sediment.Key.Unchecked
   hs-source-dirs:
       src
   ghc-options: -Wall -Wcompat -Widentities -Wincomplete-record-updates -Wincomplete-uni-patterns -Wmissing-export-lists -Wmissing-home-modules -Wpartial-fields -Wredundant-constraints
@@ -103,6 +104,7 @@ test-suite spec
       Sediment.BucketsSpec
       Sediment.BuildSpec
       Sediment.CacheFirstSpec
+      Sediment.ChecksumSpec
       Sediment.DriveSpec
       Sediment.ExampleSpec
       Sediment.FileSpec
@@ -115,6 +117,7 @@ test-suite spec
       Sediment.KeySpec
       Sediment.Manifest.TypedSpec
       Sediment.ManifestSpec
+      Sediment.ManyBlocksSpec
       Sediment.OpenedFiles
       Sediment.ParallelSpec
       Sediment.RecentSpec
@@ -124,6 +127,7 @@ test-suite spec
       Sediment.SlotsSpec
       Sediment.SortSpec
       Sediment.TasksSpec
+      Sediment.VerifySpec
       Sediment.VlqSpec
       Sediment.Written
       Paths_sediment
