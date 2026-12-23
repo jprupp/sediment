@@ -60,14 +60,14 @@ spec = do
       ioProperty $ do
         let original = BS.pack bytes
             changed = BS.pack [if i == at then b + delta else b | (i, b) <- zip [0 ..] bytes]
-        before <- checksumBytes original
-        after <- checksumBytes changed
-        pure (before =/= after)
+        old <- checksumBytes original
+        new <- checksumBytes changed
+        pure (old =/= new)
 
 -- | The bytes of a size that the expected values were computed from:
 -- byte i is (i * 7 + i div 256) mod 256.
 filler :: Int -> ByteString
-filler size = fst (BS.unfoldrN size (\i -> Just (fromIntegral (i * 7 + i `div` 256), i + 1)) 0)
+filler size = fst (BS.unfoldrN size (\(i :: Int) -> Just (fromIntegral (i * 7 + i `div` 256), i + 1)) 0)
 
 -- | Size and XXH64 (seed 0) from libxxhash.so.0 through Python ctypes.
 known :: [(Int, Word64)]

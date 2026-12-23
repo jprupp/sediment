@@ -85,12 +85,11 @@ spec = do
         verify folder >>= (`shouldSatisfy` cannotFor "cut short")
     it "works on a read-only folder, and leaves it as it was" $
       withStore $ \folder -> do
-        before <- sort <$> listDirectory folder
-        forM_ before $ \name -> setFileMode (folder </> name) 0o444
+        names <- sort <$> listDirectory folder
+        forM_ names $ \name -> setFileMode (folder </> name) 0o444
         bracket_ (setFileMode folder 0o555) (setFileMode folder 0o755) $
           verify folder >>= (`shouldSatisfy` isWhole)
-        after <- sort <$> listDirectory folder
-        after `shouldBe` before
+        sort <$> listDirectory folder >>= (`shouldBe` names)
     it "works while a writer holds the folder" $
       withStore $ \folder ->
         bracket (takeLock (folder </> "writer.lock") >>= either (fail . show) pure) releaseLock $ \_ ->
