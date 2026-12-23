@@ -71,8 +71,16 @@
 -- @combine@, older first. An empty value stays: it hides the key in the
 -- base. The join combines the base value and the recent value of each
 -- key, and drops the keys that are gone: those whose values, combined
--- from an empty value as a read does, give an empty value. It reads both
--- tiers by parts, side by side, and holds one part of each at a time.
+-- from an empty value as a read does, give an empty value.
+--
+-- A fold and a join run in a server that answers requests, so they take
+-- little memory, and as much for a tier of 100 GB as for one of 1 MB
+-- (but for the tables of first keys, which are in memory anyway). A tier
+-- of a run is made in __parts__ of 16 MiB: a block starts at each, so
+-- their size shows in the table. Each part is made in __pieces__ of
+-- 'pieceSize': only one piece of each tier is read, merged and written at
+-- a time. A record, or the records of one key, longer than that are one
+-- piece. An index tier is made by ranges of buckets of about that size.
 --
 -- An index tier is rebuilt from the records of the tiers before and the
 -- new entries, each time with the bucket bits that its count of records
@@ -90,11 +98,13 @@ module Sediment.Settle
     Effect (..),
     maintainWith,
     joinTiers,
+    foldTier,
+    pieceSize,
   )
 where
 
 import Control.Concurrent.MVar (withMVar)
-import Control.Exception (Exception, IOException, SomeException, finally, fromException, mask, mask_, throwIO, try, uninterruptibleMask_)
+import Control.Exception (Exception, IOException, SomeException, evaluate, finally, fromException, mask, mask_, throwIO, try, uninterruptibleMask_)
 import Control.Monad (foldM, forM, forM_, unless, when)
 import Data.Bits (shiftL, shiftR)
 import Data.ByteString (ByteString)
@@ -110,7 +120,7 @@ import GHC.Records (HasField)
 import Sediment.Array (replaceEnd)
 import Sediment.Drive (removeDurably, syncFile, syncFolder, syncTogether, temporaryOf)
 import Sediment.File (File (..))
-import Sediment.Fold (removeUnnamed, writeRecent)
+import Sediment.Fold (removeUnnamed)
 import Sediment.Handle hiding (count)
 import Sediment.HashIndex (Directory (..), HashIndex (..), HashLayout (..), KeyCut (..), bucketOfRecord, bucketRecords, buildPart, directoryBytes, directoryOf, indexSize, knownBits, layoutFor, recordOf)
 import Sediment.Join (Defect (..), Sorted (..), placesOf, readSpan, spans)
@@ -118,7 +128,7 @@ import Sediment.Manifest (FileName, fileNameText)
 import Sediment.Manifest.Typed (ArrayEntry (..), IndexEntry (..), Manifest (..), RunEntry (..), SlotsEntry (..), Tier (..), decodeManifest, encodeManifest, namedFiles)
 import Sediment.Names (indexFiles, runFiles)
 import Sediment.Recent (Floor (..), Taken (..), held, takeOldest)
-import Sediment.Run (Filling, FirstKeys, Span (..), addRecord, collect, concatKeys, cutKeyed, cutsOf, firstKeys, keysEnd, noRecords, sortedStream, storedKeys)
+import Sediment.Run (Filling, FirstKeys, Span (..), addRecord, concatKeys, cutKeyed, cutsOf, firstKeys, keysEnd, noRecords, storedKeys)
 import Sediment.RunRecord (runRecord, runRecordAt, runRecordSize)
 import Sediment.Schema
 import Sediment.Slots (FillStep (..), TableFills (..), encodeUndo, fillSteps, growSlots, runFillStep, slotShape)
@@ -145,7 +155,8 @@ data Effect
 
 -- | How a fold or a join touches the folder: each effect goes through
 -- @perform@, which a test uses to stop it, as a crash would; and the
--- bytes of a part of a tier that it rewrites at a time.
+-- bytes of a part of a run's tier, at which a block starts. What is in
+-- memory at a time is a piece ('pieceSize'), or a part if it is smaller.
 data Drive = Drive
   { perform :: forall a. Effect -> IO a -> IO a,
     partSize :: Int
@@ -158,6 +169,13 @@ act Drive {perform} = perform
 -- | The drive of 'maintain': each effect as it is, and parts of 16 MiB.
 realDrive :: Drive
 realDrive = Drive {perform = \_ action -> action, partSize = 16 * 1024 * 1024}
+
+-- | The most bytes of a tier that a fold or a join reads, and writes, at
+-- a time, give or take a block: 256 KiB. The records of a piece are
+-- values of the heap while they are merged, with some hundred bytes
+-- around each, so a piece of small records takes several times its size.
+pieceSize :: Int
+pieceSize = 256 * 1024
 
 -- * Upkeep
 
@@ -377,8 +395,9 @@ foldFiles drive sediment view taken = do
         records -> do
           spec <- runSpecOf sediment name
           let tiers' = tiersOf name old.runs view.opened.runs
-              before = [(entry, file) | (entry, file) <- tiers', entry.tier == Recent]
-          (files, table) <- writeRun drive folder generation name (foldRun drive.partSize spec (listToMaybe before) records)
+              before = [Sorted {keys = run.keys, file = run.file} | (entry, run) <- tiers', entry.tier == Recent]
+          (files, table) <- writeRun drive folder generation name $ \handle ->
+            foldTier (BS.hPut handle) spec drive.partSize (listToMaybe before) records
           pure (keepBase name old.runs <> [runEntry name Recent spec files table], [fileNameText (fst files), fileNameText (snd files)])
     let manifest =
           Manifest
@@ -483,36 +502,46 @@ writeRun drive folder generation name write = do
   pure ((file, keys), table)
 
 -- | Writes a recent tier of a run: the tier before, if any, with the
--- records of a fold put in, each key's values combined, older first. The
--- tier before is read and written by parts of at least so many bytes
--- ('Sediment.Fold.writeRecent'); a part with no record put in is copied
--- as it is. The records of the fold are in memory already.
-foldRun :: Int -> RunSpec -> Maybe (RunEntry, RunFile) -> [(ByteString, ByteString)] -> Handle -> IO FirstKeys
-foldRun partBytes spec before records handle = do
-  reader <- forM before $ \(_, run) -> do
-    at <- newIORef 0
-    let next size = do
-          from <- readIORef at
-          bytes <- if size == 0 then pure BS.empty else run.file.range from size
-          writeIORef at (from + BS.length bytes)
-          pure bytes
-    pure (run.keys, next)
-  result <- writeRecent (BS.hPut handle) spec.keySize partBytes reader $ \cuts ->
-    map rewritePart (cutKeyed fst cuts records)
-  orFail result
+-- records of a fold put in, each key's values combined, older first.
+-- Gives its table. A block starts at each part of at least so many bytes
+-- of the tier before. The records of the fold are in memory already.
+foldTier ::
+  -- | writes the next bytes of the new tier
+  (ByteString -> IO ()) ->
+  RunSpec ->
+  -- | the least bytes of a part
+  Int ->
+  -- | the tier before
+  Maybe Sorted ->
+  -- | the records of the fold, in key order
+  [(ByteString, ByteString)] ->
+  IO FirstKeys
+foldTier write spec partBytes before records =
+  writeParts write spec.keySize $ case before of
+    Nothing -> [pure [pure (mergeRecords spec False [] records)]]
+    Just old ->
+      let cuts = cutsOf old.keys partBytes
+          keys = map snd cuts
+          places = spans (0 : map fst cuts <> [keysEnd old.keys])
+       in zipWith3 (partOf old) places (cutKeyed snd keys (pieceCuts partBytes old)) (cutKeyed fst keys records)
   where
-    rewritePart news old
-      | null news = (old,) <$> (firstKeys =<< addRecords spec.keySize old (noRecords spec.keySize))
-      | otherwise = do
-          olds <- decodeRecords spec.keySize old
-          collect (sortedStream spec.keySize (mergeRecords spec False olds news))
+    partOf old part cuts news =
+      let places = spans (part.offset : map fst cuts <> [part.offset + part.size])
+       in pure (zipWith (piece old) places (cutKeyed fst (map snd cuts) news))
+    piece old place news = do
+      bytes <- readSpan (Just old) place
+      if null news
+        then pure [bytes]
+        else do
+          olds <- orFail (decodeRecords spec.keySize bytes)
+          pure (mergeRecords spec False olds news)
 
 -- | Writes the join of the base and the recent tier of a run, and gives
--- its table. The base is cut into parts of at least so many bytes, and a
--- block starts at each; a part with no recent record is copied as it is.
--- Both tiers are also cut at the keys that cut the recent tier into parts
--- of that size, so that one part of each tier at most is in memory,
--- however many recent records fall in one part of the base.
+-- its table. A block starts at each part of at least so many bytes of the
+-- base; a part with no recent record is copied as it is. A part is cut
+-- into pieces at the keys that cut either tier into pieces, so that one
+-- piece of each tier at most is in memory, however many recent records
+-- fall in one part of the base.
 joinTiers ::
   -- | writes the next bytes of the new base
   (ByteString -> IO ()) ->
@@ -525,33 +554,53 @@ joinTiers ::
   Maybe Sorted ->
   IO FirstKeys
 joinTiers write spec partBytes base recent = do
-  let cuts sorted = map snd (cutsOf sorted.keys partBytes)
-      baseCuts = cuts base
-      -- The cuts of the recent tier inside each part of the base
-      inner = cutKeyed id baseCuts (maybe [] cuts recent)
-      bounds = concat (zipWith (<>) ([] : map pure baseCuts) inner)
-      spansOf sorted = spans <$> placesOf spec.keySize (runRecordSize spec.keySize) sorted bounds
-  pieces <- zip <$> spansOf (Just base) <*> spansOf recent
-  tables <- go (map ((+ 1) . length) inner) pieces
-  orFail (concatKeys spec.keySize tables)
+  let keys = map snd (cutsOf base.keys partBytes)
+      cutsIn = cutKeyed id keys . map snd . pieceCuts partBytes
+      cuts = zipWith (\olds news -> List.sort (olds <> news)) (cutsIn base) (maybe (repeat []) cutsIn recent)
+  olds <- spans <$> placesIn (Just base) keys
+  news <- spans <$> placesIn recent keys
+  writeParts write spec.keySize (zipWith3 partOf cuts olds news)
   where
-    -- The tables of the parts of the base, each of so many pieces
-    go [] _ = pure []
-    go (count : counts) pieces = do
-      let (part, rest) = splitAt count pieces
-          changed = any (\(_, new) -> new.size > 0) part
-      filled <- foldM (joinPiece changed) (noRecords spec.keySize) part
-      table <- orFail (firstKeys filled)
-      (table :) <$> go counts rest
-    joinPiece changed filling (old, new) = do
+    placesIn = placesOf spec.keySize (runRecordSize spec.keySize)
+    partOf cuts old new = zipWith (piece (new.size > 0)) <$> within (Just base) old cuts <*> within recent new cuts
+    -- A part of a tier, cut at these keys
+    within tier part cuts = do
+      places <- placesIn tier cuts
+      pure (spans ([part.offset] <> take (length cuts) (drop 1 places) <> [part.offset + part.size]))
+    piece changed old new = do
       olds <- readSpan (Just base) old
       news <- readSpan recent new
-      bytes <-
-        if changed
-          then orFail (BS.concat <$> (mergeRecords spec True <$> decodeRecords spec.keySize olds <*> decodeRecords spec.keySize news))
-          else pure olds
-      write bytes
-      orFail (addRecords spec.keySize bytes filling)
+      if changed
+        then orFail (mergeRecords spec True <$> decodeRecords spec.keySize olds <*> decodeRecords spec.keySize news)
+        else pure [olds]
+
+-- | Where a tier is cut into the pieces of its parts of so many bytes:
+-- the offset and the first key of each piece but the first.
+pieceCuts :: Int -> Sorted -> [(Int, ByteString)]
+pieceCuts partBytes tier = cutsOf tier.keys (min pieceSize partBytes)
+
+-- | Writes a tier of a run by its parts, and gives its table, with a
+-- block that starts at each part. A part gives what makes each of its
+-- pieces: one is made, and written, before the next. A piece is whole
+-- records, in strings of one or more.
+writeParts :: (ByteString -> IO ()) -> Int -> [IO [IO [ByteString]]] -> IO FirstKeys
+writeParts write keySize parts = do
+  tables <- forM parts $ \part -> part >>= foldM piece (noRecords keySize) >>= orFail . firstKeys >>= evaluate
+  orFail (concatKeys keySize tables)
+  where
+    piece filling make = foldM add filling . gathered =<< make
+    add filling bytes = write bytes >> orFail (addRecords keySize bytes filling)
+
+-- | Strings joined into longer ones, each of at least 'pieceSize' but the
+-- last: the records of a fold can be many more than a piece.
+gathered :: [ByteString] -> [ByteString]
+gathered = go [] 0
+  where
+    go strings size = \case
+      [] -> [BS.concat (reverse strings) | not (null strings)]
+      bytes : rest
+        | size + BS.length bytes >= pieceSize -> BS.concat (reverse (bytes : strings)) : go [] 0 rest
+        | otherwise -> go (bytes : strings) (size + BS.length bytes) rest
 
 -- | Old and new records of a run, each in key order, as one: each key's
 -- values combined, older first; the keys that are gone dropped when asked
@@ -615,7 +664,7 @@ writeIndex drive folder file directory layout sources news = do
       directoryPath = folder </> fileNameText directory
       buckets = 2 ^ layout.bucketBits :: Int
       total = sum [indexSize source.directory | source <- sources] + sum (map BS.length news)
-      parts = max 1 (total `div` max 1 drive.partSize)
+      parts = max 1 (total `div` max 1 (min pieceSize drive.partSize))
       each = max 1 ((buckets + parts - 1) `div` parts)
       sorted = List.sortOn (BS.take 8) news
   forM_ sources $ \source ->
@@ -635,7 +684,7 @@ writeIndex drive folder file directory layout sources news = do
       go 0 sorted []
     built <- orFail (directoryOf layout (VU.concat counts))
     BS.writeFile directoryPath (directoryBytes built)
-    pure (fromIntegral (VU.sum (VU.concat counts)))
+    pure (fromIntegral (sum (map VU.sum counts)))
   where
     -- The records of a tier in the buckets of the layout from one to
     -- before another, from the buckets of the tier that hold them. With
