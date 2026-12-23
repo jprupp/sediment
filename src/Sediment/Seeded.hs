@@ -39,9 +39,14 @@ import Data.Bits (rotateL, shiftL, shiftR, xor, (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
+import Data.ByteString.Internal (unsafeCreate)
 import Data.ByteString.Unsafe (unsafeIndex)
 import Data.Char (digitToInt, intToDigit)
-import Data.Word (Word64, Word8)
+import Data.Word (Word64, Word8, byteSwap64)
+import Foreign.Ptr (castPtr)
+import Foreign.Storable (poke)
+import GHC.ByteOrder (ByteOrder (..), targetByteOrder)
+import Sediment.Key (word64At)
 import System.IO (IOMode (ReadMode), withBinaryFile)
 
 -- | The key of the hash: 16 bytes. Its 'Show' hides them, so that a log
@@ -115,8 +120,11 @@ absorb tweak (Seed seed) message = compress absorbed (wordAt message (8 * whole)
     start = State (k0 `xor` 0x736f6d6570736575) (k1 `xor` 0x646f72616e646f6d `xor` tweak) (k0 `xor` 0x6c7967656e657261) (k1 `xor` 0x7465646279746573)
     whole = BS.length message `div` 8
     -- the 8-byte words, then the last word: the rest and the length
-    absorbed = foldl step start [0 .. whole - 1]
-    step state i = compress state (wordAt message (8 * i) 8)
+    absorbed = go 0 start
+    go :: Int -> State -> State
+    go i !state
+      | i >= whole = state
+      | otherwise = go (i + 1) (compress state (wordAt message (8 * i) 8))
     compress (State v0 v1 v2 v3) word =
       let State w0 w1 w2 w3 = sipRound (sipRound (State v0 v1 v2 (v3 `xor` word)))
        in State (w0 `xor` word) w1 w2 w3
@@ -159,8 +167,19 @@ xorV1 (State v0 v1 v2 v3) x = State v0 (v1 `xor` x) v2 v3
 
 -- | The 8 bytes of a number, most significant first.
 word64Bytes :: Word64 -> ByteString
-word64Bytes n = BS.pack [fromIntegral (n `shiftR` (56 - 8 * i)) | i <- [0 .. 7]]
+word64Bytes n = unsafeCreate 8 $ \out -> poke (castPtr out) $ case targetByteOrder of
+  LittleEndian -> byteSwap64 n
+  BigEndian -> n
 
--- | The number of the so many bytes at a place, least significant first.
+-- | The number of the so many bytes at a place, 8 at most, least
+-- significant first.
 wordAt :: ByteString -> Int -> Int -> Word64
-wordAt bytes at size = foldr (\i n -> n `shiftL` 8 .|. fromIntegral (unsafeIndex bytes (at + i))) 0 [0 .. size - 1]
+wordAt bytes at size
+  | size == 8 = byteSwap64 (word64At bytes at)
+  | otherwise = go (size - 1) 0
+  where
+    go :: Int -> Word64 -> Word64
+    go i !n
+      | i < 0 = n
+      | otherwise = go (i - 1) (n `shiftL` 8 .|. fromIntegral (unsafeIndex bytes (at + i)))
+{-# INLINE wordAt #-}

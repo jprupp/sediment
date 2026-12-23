@@ -180,7 +180,7 @@ import Sediment.File (Expected (..), File (..), openPart)
 import Sediment.Fold (removeUnnamed)
 import Sediment.HashIndex (HashIndex (..), HashLayout (..), KeyCut (..), buildIndex, directoryBytes, indexSize, layoutFor, loadDirectory)
 import Sediment.HashIndex qualified as HashIndex
-import Sediment.Key (compareAt, soughtKey)
+import Sediment.Key (SoughtKey, compareAt, soughtKey)
 import Sediment.Lock qualified as Lock
 import Sediment.Manifest (FileName, fileName, fileNameText)
 import Sediment.Manifest qualified as Lines
@@ -724,20 +724,28 @@ valuesIn keySize run key = case blockOf run.keys key of
   Nothing -> pure []
   Just block -> do
     bytes <- run.file.range block.offset block.size
-    either (throwIO . userError . ("Sediment: a run: " <>)) pure (walk bytes 0)
+    either (throwIO . userError . ("Sediment: a run: " <>)) pure (valuesAt bytes (recordNotBelow keySize sought bytes))
   where
     sought = soughtKey key
-    -- Only a record of the key is taken apart, or one that is not whole,
-    -- for the reason
-    walk bytes at
+    valuesAt bytes at
       | at >= BS.length bytes = Right []
-      | size > 0 && at + size <= BS.length bytes && order == LT = walk bytes (at + size)
       | otherwise = do
-          (_, value, _) <- runRecordAt keySize bytes at
-          if order == EQ then (value :) <$> walk bytes (at + size) else Right []
+          (found, value, size) <- runRecordAt keySize bytes at
+          if found == key then (value :) <$> valuesAt bytes (at + size) else Right []
+
+-- | Where the first record of a block starts whose key is not below a key,
+-- or that is not whole, else the end of the block. Most of a lookup in a
+-- run is this walk, over half the records of a block: it makes no value
+-- of the heap.
+recordNotBelow :: Int -> SoughtKey -> ByteString -> Int
+recordNotBelow keySize sought bytes = go 0
+  where
+    go :: Int -> Int
+    go !at
+      | size > 0 && at + size <= BS.length bytes && compareAt keySize bytes at sought == LT = go (at + size)
+      | otherwise = at
       where
         size = runRecordSize keySize bytes at
-        order = compareAt keySize bytes at sought
 
 -- | The keys of a run from a key up, in key order, each with its value
 -- as 'find' gives it; keys that are gone are left out. The answer is a
