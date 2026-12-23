@@ -10,6 +10,14 @@ and this project adheres to the
 
 ### Added
 
+- Checksums: the manifest is version 3. Each file that is never changed once
+  written (`.idx`, `.dir`, `.run`, `.keys`) has an XXH64 in the manifest
+  (`Sediment.Checksum`), taken when the file is written. A fold or a join checks
+  the old files it reads, and `Sediment.Verify.verify` checks a whole folder;
+  nothing is checked on open or on a read. A mismatch stops with an error that
+  names the file. Arrays, slots and the undo list have none. Folders of version
+  2 are refused and must be built again. `xxhsum -H64 FILE` prints the same
+  value.
 - The pieces of a store for data that only grows, moved out of haskoin-indexer:
   arrays of fixed records (`Sediment.Array`), slots filled in place with their
   undo list (`Sediment.Slots`), sorted runs in blocks of 4 kB with a table of
@@ -40,7 +48,7 @@ and this project adheres to the
   the published outputs. `HashLayout` has a new field, `cut`: `AsIs` for keys
   that are hashes already, or `Seeded seed` to hash each key first, for keys
   that others can choose. A seeded index takes keys of any length.
-- `Sediment.Manifest.Typed`: the manifest of a folder as a value, in version 2
+- `Sediment.Manifest.Typed`: the manifest of a folder as a value, in version 3
   of the format (generation, seed, keep, step, arrays, slots with stamp and
   bound, indexes and runs by tier, tags), written and read on the line codec of
   `Sediment.Manifest`, with a reason for each refusal.
