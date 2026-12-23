@@ -103,6 +103,7 @@ test-suite spec
       Sediment.BucketsSpec
       Sediment.BuildSpec
       Sediment.CacheFirstSpec
+      Sediment.ChecksumSpec
       Sediment.DriveSpec
       Sediment.ExampleSpec
       Sediment.FileSpec
