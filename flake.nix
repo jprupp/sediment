@@ -18,7 +18,7 @@
     # TEMPORARY: bytewise, from its branch first-release until it is on
     # Hackage; stack.yaml names the same commit.
     bytewise = {
-      url = "github:jprupp/bytewise/f8c5e6a2c3bc0f2a058a7d766c8dcfc50fa56ff9";
+      url = "github:jprupp/bytewise/23be95351e6ea19a3ef651266c88c7c7e7a04fe8";
       flake = false;
     };
   };
