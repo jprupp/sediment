@@ -48,7 +48,11 @@ An index has two checksums (`.idx` and `.dir`), a run has two (`.run` and
   program. Never when the folder is opened, and never when a read is answered.
 - **A mismatch** stops the fold, the join or the command with an error that
   names the file. Nothing is repaired, retried or skipped. Build the folder
-  again.
+  again. The folder does not remember the damage: after a `FileDamaged` the
+  program stops calling `maintain`, or it reads the same files again each time.
+- **A fold or a join** checks what it then reads: the open files, and the tables
+  in memory. It reads the records a second time to merge them, and that read is
+  not checked.
 - **Version 2 folders** are refused as another version. They must be built
   again; there is no migration.
 - `xxhsum -H64 FILE` prints the same value as the manifest holds for FILE.

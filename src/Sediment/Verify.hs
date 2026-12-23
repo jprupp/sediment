@@ -31,12 +31,18 @@
 -- meanwhile stays readable until it is closed.
 --
 -- A fold or a join may commit a new manifest and delete files of the one
--- before while 'verify' opens them. So when a file does not open, the
--- manifest is read again: if it is another one, its files are opened
--- instead; if it is the same, the file is missing. Files that all open are
--- those of the manifest that was read: the name of a file with a checksum
--- carries its generation, generations only go up, and a file that a
--- manifest names is not written again.
+-- before while 'verify' opens them. So when a file does not open, or is
+-- found damaged, the manifest is read again. If it is another one that
+-- names none of the files with a problem, they are gone from the folder,
+-- and 'verify' starts over with the files of the new manifest. If it still
+-- names one, that problem stands, and 'verify' does not start over: beside
+-- a program that commits all the time it would never end. Files that all
+-- open are those of the manifest that was read: the name of a file with a
+-- checksum carries its generation, generations only go up, and a file that
+-- a manifest names is not written again.
+--
+-- One bad file does not end the check: the others are read all the same,
+-- and every problem is reported at the end.
 module Sediment.Verify
   ( -- * A folder
     Damaged (..),
@@ -51,19 +57,19 @@ module Sediment.Verify
 
     -- * One file
     checkFile,
+    compared,
   )
 where
 
 import Control.Exception (IOException, bracket, try)
-import Control.Monad (forM)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
+import Data.Either (partitionEithers)
 import Data.List (intercalate)
-import Data.Maybe (mapMaybe)
 import Data.Word (Word64)
 import Sediment.Checksum (Checksum, checksumFd, checksumFile, checksumHex)
-import Sediment.File (Expected (..), File (..), openParts)
+import Sediment.File (Expected (..), File (..), openPart)
 import Sediment.Manifest (LinesFailure (..), fileNameText)
 import Sediment.Manifest.Typed (ArrayEntry (..), IndexEntry (..), Manifest (..), RunEntry (..), SlotsEntry (..), decodeManifest)
 import Sediment.Names (manifestName)
@@ -92,9 +98,11 @@ data Verified = Verified
 
 -- | Why a folder is not verified.
 data VerifyFailure
-  = -- | the folder could not be checked to the end, and why: its manifest
-    -- is missing, malformed or of another version, a file is missing or
-    -- cannot be read, or an array or a file of slots is too short
+  = -- | the folder could not be checked whole, and why: its manifest is
+    -- missing, malformed or of another version, a file is missing or
+    -- cannot be read, or an array or a file of slots is too short. The
+    -- words name each such file on a line of its own, then the files that
+    -- were read and are damaged, as 'showVerifyFailure' does.
     CannotVerify !String
   | -- | every file was read, and these are damaged: all of them, in the
     -- order of the manifest
@@ -105,8 +113,11 @@ data VerifyFailure
 showVerifyFailure :: VerifyFailure -> String
 showVerifyFailure = \case
   CannotVerify why -> "the folder cannot be verified: " <> why
-  DamagedFiles damaged ->
-    intercalate "\n" (map line damaged <> ["Nothing repairs a damaged file: build the folder again."])
+  DamagedFiles damaged -> intercalate "\n" (damagedLines damaged)
+
+-- | A line for each damaged file, and one that says what to do.
+damagedLines :: [Damaged] -> [String]
+damagedLines damagedFiles = map line damagedFiles <> ["Nothing repairs a damaged file: build the folder again."]
   where
     line :: Damaged -> String
     line damaged =
@@ -116,7 +127,7 @@ showVerifyFailure = \case
 -- | Compares the files of a folder with the checksums of its manifest
 -- (the head of the module says which, and why this is safe beside a
 -- running program). It reads the files whole, one after the other, 1 MiB
--- at a time.
+-- at a time, up to the last also when one is damaged or cannot be read.
 verify :: FilePath -> IO (Either VerifyFailure Verified)
 verify folder = verifyNamed path $ \text -> case decodeManifest text of
   Left (OtherVersion version) -> Left ("it is of version " <> show version <> " of the format, which this program does not read")
@@ -148,13 +159,59 @@ verifyNamed path named = readManifest >>= either cannot against
       Left why -> cannot (path <> ": " <> why)
       Right files -> do
         let parts = [(name, AtLeast 0) | (name, _) <- files.summed] <> files.plain
-        outcome <- bracket (openParts parts) (mapM_ (mapM_ (closeFd . fst))) (traverse (compareAll . zip files.summed))
+        outcome <- withParts parts $ \opened -> do
+          let unopened = [Unread name why | Left (name, why) <- opened]
+          -- Before the long read: files that are only gone need none
+          standing text unopened >>= \case
+            Left newer -> pure (Left newer)
+            Right _ -> do
+              (problems, sizes) <- compareAll (zip files.summed opened)
+              fmap (,sizes) <$> standing text (unopened <> problems)
         case outcome of
-          Right result -> pure result
-          Left (name, why) ->
-            readManifest >>= \case
-              Right newer | newer /= text -> against newer
-              _ -> cannot (name <> ": " <> why)
+          Left newer -> against newer
+          Right ([], sizes) -> pure (Right Verified {files = length sizes, bytes = sum sizes})
+          Right (problems, _) -> pure (Left (failureOf problems))
+    -- The problems found with the files of a manifest that still stand: all
+    -- of them, unless the manifest is another one now; then those with
+    -- files that it names too. Or the manifest to start over with, if it
+    -- names none of them
+    standing :: ByteString -> [Problem] -> IO (Either ByteString [Problem])
+    standing _ [] = pure (Right [])
+    standing text problems =
+      readManifest >>= \case
+        Right newer
+          | newer /= text ->
+              pure $ case filter (either (\_ _ -> False) stands (named newer)) problems of
+                [] -> Left newer
+                left -> Right left
+        _ -> pure (Right problems)
+    stands :: Named -> Problem -> Bool
+    stands files = \case
+      Unread name _ -> name `elem` (map fst files.summed <> map fst files.plain)
+      Changed damaged -> (damaged.file, damaged.wanted) `elem` files.summed
+
+-- | What is wrong with one file.
+data Problem
+  = -- | it does not open, is too short or cannot be read, and why
+    Unread !FilePath !String
+  | -- | its bytes are not those that were written
+    Changed !Damaged
+
+-- | One or more problems as a failure.
+failureOf :: [Problem] -> VerifyFailure
+failureOf problems = case [name <> ": " <> why | Unread name why <- problems] of
+  [] -> DamagedFiles damaged
+  unread -> CannotVerify (intercalate "\n" (unread <> if null damaged then [] else damagedLines damaged))
+  where
+    damaged = [one | Changed one <- problems]
+
+-- | Opens files, each as 'openPart' does, also after one that fails, and
+-- closes them after the action.
+withParts :: [(FilePath, Expected)] -> ([Either (FilePath, String) (Fd, File IO)] -> IO a) -> IO a
+withParts parts action = go parts []
+  where
+    go [] opened = action (reverse opened)
+    go (part : rest) opened = bracket (openPart part) (mapM_ (closeFd . fst)) (go rest . (: opened))
 
 -- | The files with a checksum: their paths and checksums. Their sizes are
 -- not looked at apart: a file cut short has another checksum.
@@ -176,19 +233,17 @@ counted folder manifest =
         <> [(entry.file, entry.count, entry.recordSize) | entry <- manifest.slots]
   ]
 
--- | Compares open files with their checksums, one after the other, up to
--- the last also when one is damaged. A file that cannot be read ends it.
-compareAll :: [((FilePath, Checksum), (Fd, File IO))] -> IO (Either VerifyFailure Verified)
-compareAll opened = do
-  results <- try . forM opened $ \((path, checksum), (fd, part)) -> do
-    result <- compared path checksum (checksumFd fd)
-    size <- part.size
-    pure (result, fromIntegral size)
-  pure $ case results of
-    Left e -> Left (CannotVerify (show (e :: IOException)))
-    Right checked -> case mapMaybe fst checked of
-      [] -> Right Verified {files = length checked, bytes = sum (map snd checked)}
-      damaged -> Left (DamagedFiles damaged)
+-- | Compares the files that are open with their checksums, one after the
+-- other, up to the last: the problems, and the sizes of the whole files.
+compareAll :: [((FilePath, Checksum), Either (FilePath, String) (Fd, File IO))] -> IO ([Problem], [Word64])
+compareAll files = partitionEithers <$> sequence [comparedOne path checksum opened | ((path, checksum), Right opened) <- files]
+  where
+    comparedOne :: FilePath -> Checksum -> (Fd, File IO) -> IO (Either Problem Word64)
+    comparedOne path checksum (fd, part) =
+      try (compared path checksum (checksumFd fd)) >>= \case
+        Left e -> pure (Left (Unread path (show (e :: IOException))))
+        Right (Just damaged) -> pure (Left (Changed damaged))
+        Right Nothing -> Right . fromIntegral <$> part.size
 
 -- | Compares one file with its checksum: 'Nothing' for a file that is
 -- whole. A file that is missing or cannot be read throws an 'IOError'

@@ -100,7 +100,7 @@ import Data.Map.Strict qualified as Map
 import Data.Vector qualified as V
 import Data.Vector.Unboxed qualified as VU
 import Data.Word (Word64)
-import Sediment.Checksum (Checksum, checksumFile)
+import Sediment.Checksum (Checksum, sumsOf)
 import Sediment.Drive (removeIfThere, syncFolder, syncTogether, writeDurably)
 import Sediment.HashIndex (Directory, HashLayout (..), KeyCut (..), buildIndex, buildPart, directoryBytes, directoryOf, layoutFor, recordOf)
 import Sediment.Lock (LockFailure, releaseLock, takeLock)
@@ -145,11 +145,6 @@ data State = State
 -- | The checksums of the two files of a run or of an index: its records,
 -- then its table.
 type Sums = (Checksum, Checksum)
-
--- | Reads the two files of a run or of an index back, once they are
--- closed, for their checksums.
-sumsOf :: FilePath -> FilePath -> IO Sums
-sumsOf records table = (,) <$> checksumFile records <*> checksumFile table
 
 -- | Why a build was refused or failed.
 data BuildFailure

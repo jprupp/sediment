@@ -79,8 +79,6 @@ writeFolder folder schema keep seed contents = do
           (bytes, directory) = orFail (buildIndex layout records)
       BS.writeFile (folder </> fileOf spec.name (suffix <> ".idx")) bytes
       BS.writeFile (folder </> fileOf spec.name (suffix <> ".dir")) (directoryBytes directory)
-      checksum <- checksumBytes bytes
-      directoryChecksum <- checksumBytes (directoryBytes directory)
       pure
         IndexEntry
           { name = spec.name,
@@ -91,8 +89,8 @@ writeFolder folder schema keep seed contents = do
             fingerprint = layout.fingerprintSize,
             payload = spec.payload,
             count = fromIntegral (length entries),
-            checksum,
-            directoryChecksum,
+            checksum = checksumBytes bytes,
+            directoryChecksum = checksumBytes (directoryBytes directory),
             seeded = spec.seeded
           }
   runs <- fmap concat . forM schema.runs $ \spec ->
@@ -101,8 +99,6 @@ writeFolder folder schema keep seed contents = do
           (bytes, keys) = orFail (collect (sortedStream spec.keySize [runRecord key value | (key, value) <- sortOn fst records]))
       BS.writeFile (folder </> fileOf spec.name (suffix <> ".run")) bytes
       BS.writeFile (folder </> fileOf spec.name (suffix <> ".keys")) (storedKeys keys)
-      checksum <- checksumBytes bytes
-      keysChecksum <- checksumBytes (storedKeys keys)
       pure
         RunEntry
           { name = spec.name,
@@ -111,8 +107,8 @@ writeFolder folder schema keep seed contents = do
             keys = named spec.name (suffix <> ".keys"),
             keySize = spec.keySize,
             count = fromIntegral (BS.length bytes),
-            checksum,
-            keysChecksum
+            checksum = checksumBytes bytes,
+            keysChecksum = checksumBytes (storedKeys keys)
           }
   let manifest =
         Manifest

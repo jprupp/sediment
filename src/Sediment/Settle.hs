@@ -51,21 +51,30 @@
 --    name are deleted. A view that holds the old files reads them until
 --    it lets go: a deleted file stays readable through its descriptor.
 --
--- Before it writes anything, the second step reads whole each old file
--- that it makes a new one from, and compares its checksum with the one of
--- the manifest ("Sediment.Verify"): a fold, the recent tiers of the
--- indexes and the runs that its steps touch; a join, both tiers of its
--- table. New files made from a damaged one would have good checksums, and
--- the damage would no longer show. When one differs, the call gives
--- 'FileDamaged', which names it. The folder, its manifest and the views
--- stay as they were, and reads go on; the data must be built again, since
--- each later call gives the same.
+-- Before it writes anything, the second step sums each old file that it
+-- makes a new one from, and compares the checksum with the one of the
+-- manifest ("Sediment.Verify"): a fold, the recent tiers of the indexes
+-- and the runs that its steps touch; a join, both tiers of its table. New
+-- files made from damaged bytes would have good checksums, and the damage
+-- would no longer show. It sums what it then reads, not what is at the
+-- path now, which can be another file: the records, through the open file;
+-- the tables (@.dir@, @.keys@), as they are in memory since the folder was
+-- opened or the tier written. So each file of records is read twice, and
+-- the second read, the one that makes the new file, is __not checked__:
+-- damage that comes between the two is not found. This is accepted.
 --
--- Any other failure before the commit leaves the old manifest and its files: the
--- call gives it as a t'FoldFailure', and the next call tries again, from
--- the files that the manifest names. After the commit, the new files are
--- published whatever happens; a failure of the deletes is left to the
--- next call or to the next 'Sediment.Handle.open'.
+-- When a checksum differs, the call gives 'FileDamaged', which names the
+-- file. The folder, its manifest and the views stay as they were, and
+-- reads go on, but the data must be built again. Nothing remembers the
+-- damage: each later call sums the files again, up to the damaged one. So
+-- the caller stops calling 'maintain' after a 'FileDamaged'.
+--
+-- Any other failure before the commit, an error of the drive while a file
+-- is summed too, leaves the old manifest and its files: the call gives it
+-- as a t'FoldFailure', and the next call tries again, from the files that
+-- the manifest names. After the commit, the new files are published
+-- whatever happens; a failure of the deletes is left to the next call or
+-- to the next 'Sediment.Handle.open'.
 --
 -- A call that is due first reads the generation of the manifest on the
 -- drive. If it is not the handle's, a commit went through that the handle
@@ -114,8 +123,9 @@ module Sediment.Settle
 where
 
 import Control.Concurrent.MVar (withMVar)
-import Control.Exception (Exception, IOException, SomeException, evaluate, finally, fromException, mask, mask_, throwIO, try, uninterruptibleMask_)
+import Control.Exception (Exception, IOException, SomeException, evaluate, finally, fromException, mask, mask_, onException, throwIO, try, uninterruptibleMask_)
 import Control.Monad (foldM, forM, forM_, unless, when)
+import Data.Bifunctor qualified as Bifunctor
 import Data.Bits (shiftL, shiftR)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -128,7 +138,7 @@ import Data.Vector.Unboxed qualified as VU
 import Data.Word (Word64)
 import GHC.Records (HasField)
 import Sediment.Array (replaceEnd)
-import Sediment.Checksum (Checksum, checksumFile)
+import Sediment.Checksum (Checksum, checksumBytes, checksumOf, sumsOf)
 import Sediment.Drive (removeDurably, syncFile, syncFolder, syncTogether, temporaryOf)
 import Sediment.File (File (..))
 import Sediment.Fold (removeUnnamed)
@@ -143,7 +153,7 @@ import Sediment.Run (Filling, FirstKeys, Span (..), addRecord, concatKeys, cutKe
 import Sediment.RunRecord (runRecord, runRecordAt, runRecordSize)
 import Sediment.Schema
 import Sediment.Slots (FillStep (..), TableFills (..), encodeUndo, fillSteps, growSlots, runFillStep, slotShape)
-import Sediment.Verify (Damaged, VerifyFailure (..), checkFile, showVerifyFailure)
+import Sediment.Verify (Damaged, VerifyFailure (..), compared, showVerifyFailure)
 import System.Directory (doesFileExist, renameFile)
 import System.FilePath ((</>))
 import System.IO (Handle, IOMode (WriteMode), withBinaryFile)
@@ -214,41 +224,40 @@ maintainWith drive sediment = withMVar sediment.upkeep $ \() -> mask $ \restore 
     Left failure -> pure (Left failure)
     Right Nothing -> pure (Right Idle)
     Right (Just (view, job)) -> (`finally` release view) $ do
+      checked <- restore (attempt (firstDamaged (sourcesOf sediment.folder view job))) `onException` unfold
+      case checked of
+        Left why -> Left (FoldFailure why) <$ unfold
+        Right (Just damaged) -> Left (FileDamaged (showVerifyFailure (DamagedFiles [damaged]))) <$ unfold
+        Right Nothing -> Bifunctor.first FoldFailure <$> write restore view job
+  where
+    -- The files, their commit and the swap
+    write :: (forall a. IO a -> IO a) -> View -> Job -> IO (Either String Maintained)
+    write restore view job = do
       committed <- newIORef False
       pending <- newIORef Nothing
-      outcome <- try @SomeException . restore $ do
-        checked <- attempt (firstDamaged sediment.folder (sourcesOf view.opened.manifest job))
-        case checked of
-          Left why -> pure (Left (FoldFailure why))
-          Right (Just damaged) -> pure (Left (FileDamaged (showVerifyFailure (DamagedFiles [damaged]))))
-          Right Nothing -> either (Left . FoldFailure) Right <$> writeFiles drive sediment view job committed pending
+      outcome <- try @SomeException (restore (writeFiles drive sediment view job committed pending))
       done <- readIORef committed
       if not done
         then do
-          abandon pending
+          (readIORef pending >>= mapM_ closeOpened) `finally` unfold
           case outcome of
-            Right (Left failure) -> pure (Left failure)
-            Right (Right ()) -> pure (Left (FoldFailure "the fold ended before its commit"))
+            Right (Left why) -> pure (Left why)
+            Right (Right ()) -> pure (Left "the fold ended before its commit")
             Left e -> throwIO e
         else do
           -- Committed: the new files are published, whatever came after
           -- the rename
           swapped <- readIORef pending >>= maybe (pure (Left "the new files were not opened")) (swap job)
           case (swapped, outcome) of
-            (Left why, _) -> pure (Left (FoldFailure why))
+            (Left why, _) -> pure (Left why)
             (Right maintained, Right (Right ())) -> do
               _ <- try @IOException (cleanUp drive sediment.folder)
               pure (Right maintained)
-            (Right _, Right (Left (FoldFailure why))) -> pure (Left (FoldFailure ("committed and published, then: " <> why)))
-            (Right _, Right (Left damaged)) -> pure (Left damaged)
+            (Right _, Right (Left why)) -> pure (Left ("committed and published, then: " <> why))
             (Right _, Left e) -> throwIO e
-  where
-    -- Before the commit: the new files close, and rollbacks are free
-    -- again. Neither this nor the swap is stopped by a kill while it waits
-    -- for the writer, who is brief
-    abandon pending = uninterruptibleMask_ $ do
-      (readIORef pending >>= mapM_ closeOpened)
-        `finally` withWriter sediment (\writer -> pure (writer {folding = Nothing}, ()))
+    -- Before the commit: rollbacks are free again. Neither this nor the
+    -- swap is stopped by a kill while it waits for the writer, who is brief
+    unfold = uninterruptibleMask_ (withWriter sediment (\writer -> pure (writer {folding = Nothing}, ())))
     swap job new = uninterruptibleMask_ . withWriter sediment $ \writer -> do
       now <- publishedNow sediment
       case job of
@@ -308,28 +317,40 @@ joinDue above manifest =
     [JoinIndex entry.name | entry <- manifest.indexes, entry.tier == Recent, toInteger entry.count * toInteger (entry.fingerprint + entry.payload) > toInteger above]
       <> [JoinRun entry.name | entry <- manifest.runs, entry.tier == Recent, toInteger entry.count > toInteger above]
 
--- | The old files that a job makes new ones from, with their checksums.
-sourcesOf :: Manifest -> Job -> [(FileName, Checksum)]
-sourcesOf manifest = \case
+-- | The old files that a job makes new ones from: the path of each, its
+-- checksum in the manifest, and the checksum of what the job reads: the
+-- records through the open file, the table as it is in memory.
+sourcesOf :: FilePath -> View -> Job -> [(FilePath, Checksum, IO Checksum)]
+sourcesOf folder view = \case
   FoldJob _ taken ->
     concat $
-      [indexSums entry | entry <- manifest.indexes, entry.tier == Recent, touched entry.name taken.entries]
-        <> [runSums entry | entry <- manifest.runs, entry.tier == Recent, touched entry.name taken.records]
-  JoinIndex name -> concatMap indexSums (entriesOf name manifest.indexes)
-  JoinRun name -> concatMap runSums (entriesOf name manifest.runs)
+      [indexSums tier | name <- tableNames [e.name | e <- manifest.indexes], touched name taken.entries, tier@(entry, _) <- indexTiers name, entry.tier == Recent]
+        <> [runSums tier | name <- tableNames [e.name | e <- manifest.runs], touched name taken.records, tier@(entry, _) <- runTiers name, entry.tier == Recent]
+  JoinIndex name -> concatMap indexSums (indexTiers name)
+  JoinRun name -> concatMap runSums (runTiers name)
   where
+    manifest = view.opened.manifest
     touched name = not . null . Map.findWithDefault [] name
-    indexSums :: IndexEntry -> [(FileName, Checksum)]
-    indexSums entry = [(entry.file, entry.checksum), (entry.directory, entry.directoryChecksum)]
-    runSums :: RunEntry -> [(FileName, Checksum)]
-    runSums entry = [(entry.file, entry.checksum), (entry.keys, entry.keysChecksum)]
+    indexTiers name = tiersOf name manifest.indexes view.opened.indexes
+    runTiers name = tiersOf name manifest.runs view.opened.runs
+    pathOf name = folder </> fileNameText name
+    indexSums :: (IndexEntry, HashIndex) -> [(FilePath, Checksum, IO Checksum)]
+    indexSums (entry, index) =
+      [ (pathOf entry.file, entry.checksum, checksumOf index.file),
+        (pathOf entry.directory, entry.directoryChecksum, evaluate (checksumBytes (directoryBytes index.directory)))
+      ]
+    runSums :: (RunEntry, RunFile) -> [(FilePath, Checksum, IO Checksum)]
+    runSums (entry, run) =
+      [ (pathOf entry.file, entry.checksum, checksumOf run.file),
+        (pathOf entry.keys, entry.keysChecksum, evaluate (checksumBytes (storedKeys run.keys)))
+      ]
 
--- | The first of these files of a folder whose bytes do not have its
--- checksum, each read whole, one after the other.
-firstDamaged :: FilePath -> [(FileName, Checksum)] -> IO (Maybe Damaged)
-firstDamaged folder = \case
+-- | The first of these files whose checksum is not the one it must have,
+-- summed one after the other.
+firstDamaged :: [(FilePath, Checksum, IO Checksum)] -> IO (Maybe Damaged)
+firstDamaged = \case
   [] -> pure Nothing
-  (name, checksum) : rest -> checkFile (folder </> fileNameText name) checksum >>= maybe (firstDamaged folder rest) (pure . Just)
+  (path, checksum, sums) : rest -> compared path checksum sums >>= maybe (firstDamaged rest) (pure . Just)
 
 -- | Writes the files of a job, up to the commit, and opens them: the new
 -- files go in @pending@ once open, and @committed@ is set at the rename.
@@ -469,7 +490,7 @@ foldIndex drive folder old generation name tiers' entries = do
   records <- orFail (mapM (uncurry (recordOf layout)) entries)
   (file, directory) <- orFail (indexFiles name generation)
   count <- writeIndex drive folder file directory layout (map snd recent) records
-  (checksum, directoryChecksum) <- sumsOf folder file directory
+  (checksum, directoryChecksum) <- sumsOf (folder </> fileNameText file) (folder </> fileNameText directory)
   pure
     ( IndexEntry {name, tier = Recent, file, directory, bucketBits = layout.bucketBits, fingerprint = layout.fingerprintSize, payload = template.payload, count, checksum, directoryChecksum, seeded = template.seeded},
       [fileNameText file, fileNameText directory]
@@ -492,7 +513,7 @@ joinIndex drive sediment view name = attempt $ do
       layout = layoutFor [index.directory.layout | (_, index) <- sources] total template.payload (if template.seeded then Seeded old.seed else AsIs)
   (file, directory) <- orFail (indexFiles name generation)
   count <- writeIndex drive sediment.folder file directory layout (map snd sources) []
-  (checksum, directoryChecksum) <- sumsOf sediment.folder file directory
+  (checksum, directoryChecksum) <- sumsOf (sediment.folder </> fileNameText file) (sediment.folder </> fileNameText directory)
   let entry = IndexEntry {name, tier = Base, file, directory, bucketBits = layout.bucketBits, fingerprint = layout.fingerprintSize, payload = template.payload, count, checksum, directoryChecksum, seeded = template.seeded}
       indexes = concat [if other == name then [entry] else entriesOf other old.indexes | other <- tableNames [e.name | e <- old.indexes]]
   pure (retabled old generation indexes old.runs, [fileNameText file, fileNameText directory])
@@ -551,7 +572,7 @@ writeRun drive folder generation name write = do
     table <- withBinaryFile path WriteMode write
     BS.writeFile keysPath (storedKeys table)
     pure table
-  (checksum, keysChecksum) <- sumsOf folder file keys
+  (checksum, keysChecksum) <- sumsOf path keysPath
   pure ((file, keys), NewRun {table, checksum, keysChecksum})
 
 -- | Writes a recent tier of a run: the tier before, if any, with the
@@ -762,13 +783,6 @@ writeIndex drive folder file directory layout sources news = do
           else BS.take (length here * size') (BS.drop (length before * size') records)
 
 -- * Helpers
-
--- | The checksums of the two files of a new tier, read back once they
--- are closed.
-sumsOf :: FilePath -> FileName -> FileName -> IO (Checksum, Checksum)
-sumsOf folder records table = (,) <$> sumOf records <*> sumOf table
-  where
-    sumOf name = checksumFile (folder </> fileNameText name)
 
 -- | The tiers of a table, base first, each with its open file.
 tiersOf :: (HasField "name" entry Name, HasField "tier" entry Tier) => Name -> [entry] -> Map.Map Name [file] -> [(entry, file)]

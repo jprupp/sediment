@@ -9,8 +9,11 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Word (Word64)
 import Sediment.Checksum
+import Sediment.Drive (withFd)
+import Sediment.File (positionedFile)
 import Sediment.Folder (withFolder)
 import System.FilePath ((</>))
+import System.Posix.IO (OpenMode (ReadOnly))
 import Test.Hspec
 import Test.Hspec.QuickCheck (prop)
 import Test.QuickCheck
@@ -19,24 +22,23 @@ spec :: Spec
 spec = do
   describe "checksumBytes" $ do
     it "gives the known answers of the empty string and of abc" $ do
-      checksumBytes "" >>= (`shouldBe` Checksum 0xef46db3751d8e999)
-      checksumBytes "abc" >>= (`shouldBe` Checksum 0x44bc2cf5ad770999)
+      checksumBytes "" `shouldBe` Checksum 0xef46db3751d8e999
+      checksumBytes "abc" `shouldBe` Checksum 0x44bc2cf5ad770999
     mapM_
       ( \(size, expected) ->
           it ("gives the known answer for " <> show size <> " bytes") $
-            checksumBytes (filler size) >>= (`shouldBe` Checksum expected)
+            checksumBytes (filler size) `shouldBe` Checksum expected
       )
       known
-  describe "checksumFile" $
+  describe "checksumFile, and checksumOf an open file" $
     mapM_
       ( \(size, expected) ->
-          it ("equals checksumBytes for " <> show size <> " bytes") $
+          it ("give the known answer for " <> show size <> " bytes") $
             withFolder $ \folder -> do
               let path = folder </> "f"
               BS.writeFile path (filler size)
-              checksumFile path >>= (`shouldBe` Checksum expected)
-              byBytes <- checksumBytes (filler size)
-              checksumFile path >>= (`shouldBe` byBytes)
+              checksumFile path `shouldReturn` Checksum expected
+              withFd path ReadOnly (checksumOf . positionedFile path size) `shouldReturn` Checksum expected
       )
       ((0, 0xef46db3751d8e999) : known)
   describe "hex" $ do
@@ -57,12 +59,7 @@ spec = do
         ["gf46db3751d8e999", "ef46db3751d8e99g", "+f46db3751d8e999", " f46db3751d8e999", "ef46db3751d8e99\n", ""]
   describe "a changed byte" $
     prop "changes the checksum" $ \(NonEmpty bytes) -> forAll (chooseInt (0, length bytes - 1)) $ \at -> forAll (chooseEnum (1, 255)) $ \delta ->
-      ioProperty $ do
-        let original = BS.pack bytes
-            changed = BS.pack [if i == at then b + delta else b | (i, b) <- zip [0 ..] bytes]
-        old <- checksumBytes original
-        new <- checksumBytes changed
-        pure (old =/= new)
+      checksumBytes (BS.pack bytes) =/= checksumBytes (BS.pack [if i == at then b + delta else b | (i, b) <- zip [0 ..] bytes])
 
 -- | The bytes of a size that the expected values were computed from:
 -- byte i is (i * 7 + i div 256) mod 256.

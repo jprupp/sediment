@@ -22,8 +22,10 @@ module Sediment.Checksum
     checksumHex,
     checksumFromHex,
     checksumBytes,
+    checksumOf,
     checksumFd,
     checksumFile,
+    sumsOf,
   )
 where
 
@@ -37,7 +39,9 @@ import Foreign.Ptr (Ptr, castPtr, plusPtr)
 import Foreign.Storable (Storable (peekByteOff))
 import GHC.ByteOrder (ByteOrder (..), targetByteOrder)
 import Sediment.Drive (withFd, withMemory)
+import Sediment.File (File (..), bytesFile)
 import System.IO (SeekMode (AbsoluteSeek))
+import System.IO.Unsafe (unsafeDupablePerformIO)
 import System.Posix.IO (OpenMode (ReadOnly), fdReadBuf, fdSeek)
 import System.Posix.Types (Fd)
 
@@ -60,15 +64,33 @@ checksumFromHex word
   | otherwise = Nothing
 
 -- | The checksum of bytes in memory.
-checksumBytes :: ByteString -> IO Checksum
-checksumBytes bytes = unsafeUseAsCStringLen bytes $ \(start, size) -> do
-  let whole = size - size `mod` stripe
-  lanes <- stripes (castPtr start) whole firstLanes
-  finish lanes size (castPtr start `plusPtr` whole) (size - whole)
+checksumBytes :: ByteString -> Checksum
+checksumBytes bytes = unsafeDupablePerformIO (checksumOf (bytesFile bytes))
+
+-- | The checksum of a file that is open for reads at a place: of the
+-- bytes that its readers get, whatever is at its path now.
+checksumOf :: File IO -> IO Checksum
+checksumOf file = go firstLanes 0
+  where
+    go !lanes !total = do
+      bytes <- file.range total piece
+      next <- unsafeUseAsCStringLen bytes $ \(start, size) -> do
+        let whole = size - size `mod` stripe
+        after <- stripes (castPtr start) whole lanes
+        -- Only the last read gives less than a piece
+        if size == piece
+          then pure (Right after)
+          else Left <$> finish after (total + size) (castPtr start `plusPtr` whole) (size - whole)
+      either pure (\after -> go after (total + piece)) next
 
 -- | The checksum of a file, from its path.
 checksumFile :: FilePath -> IO Checksum
 checksumFile path = withFd path ReadOnly checksumFd
+
+-- | The checksums of the two files of a new run or index, its records and
+-- its table, read back from their paths once they are closed.
+sumsOf :: FilePath -> FilePath -> IO (Checksum, Checksum)
+sumsOf records table = (,) <$> checksumFile records <*> checksumFile table
 
 -- | The checksum of a whole file, through a descriptor that no other
 -- thread uses.

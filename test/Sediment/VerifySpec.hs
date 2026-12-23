@@ -1,4 +1,5 @@
 {-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE NoFieldSelectors #-}
 
@@ -9,23 +10,25 @@ module Sediment.VerifySpec (spec) where
 
 import Control.Concurrent.Async (poll, wait, withAsync)
 import Control.Exception (IOException, bracket, bracket_)
-import Control.Monad (forM_)
+import Control.Monad (forM_, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
-import Data.List (isInfixOf, sort)
+import Data.IORef (IORef, modifyIORef, newIORef, readIORef)
+import Data.List (isInfixOf, nub, sort)
 import Data.Maybe (fromMaybe)
 import Data.Word (Word64)
 import Sediment.Checksum (Checksum (..), checksumBytes)
 import Sediment.Folder (withFolder)
 import Sediment.Lock (releaseLock, takeLock)
-import Sediment.Manifest (FileName, fileName)
+import Sediment.Manifest (FileName, fileName, fileNameText)
 import Sediment.Manifest.Typed
 import Sediment.OpenedFiles (filesOpenIn)
 import Sediment.Seeded (Seed, seedFromHex)
 import Sediment.Verify
 import System.Directory (createDirectory, listDirectory, removeFile, renameFile)
 import System.FilePath ((</>))
+import System.IO.Unsafe (unsafePerformIO)
 import System.Posix.Files (setFileMode)
 import Test.Hspec
 
@@ -34,9 +37,9 @@ spec = do
   describe "verify" $ do
     it "counts the files and the bytes that have a checksum" $
       withStore $ \folder ->
-        verify folder `shouldReturn` Right Verified {files = 4, bytes = fromIntegral (sum (map (BS.length . contentOf 1) summed))}
+        verify folder `shouldReturn` Right (wholeOf 1)
     it "finds one changed byte in each file that has a checksum" $
-      forM_ summed $ \suffix -> withStore $ \folder -> do
+      forM_ summedSuffixes $ \suffix -> withStore $ \folder -> do
         damaged <- damage folder suffix flipLast
         verify folder `shouldReturn` Left (DamagedFiles [damaged])
     it "finds a file cut short, and one that is empty" $
@@ -45,10 +48,10 @@ spec = do
         verify folder `shouldReturn` Left (DamagedFiles [damaged])
     it "reports every damaged file, in the order of the manifest" $
       withStore $ \folder -> do
-        damaged <- mapM (\suffix -> damage folder suffix flipLast) summed
+        damaged <- mapM (\suffix -> damage folder suffix flipLast) summedSuffixes
         verify folder `shouldReturn` Left (DamagedFiles damaged)
     it "cannot verify a folder that misses a file, and names it" $
-      forM_ (map (nameOf 1) summed <> ["blocks.arr", "spenders.slt"]) $ \name -> withStore $ \folder -> do
+      forM_ (map (nameOf 1) summedSuffixes <> ["blocks.arr", "spenders.slt"]) $ \name -> withStore $ \folder -> do
         removeFile (folder </> name)
         verify folder >>= (`shouldSatisfy` cannotFor (folder </> name))
     it "cannot verify a file that cannot be read, and names it" $
@@ -58,6 +61,17 @@ spec = do
         removeFile path
         createDirectory path
         verify folder >>= (`shouldSatisfy` cannotFor path)
+    it "reads on past files that are missing or cannot be read, and names the damaged ones too" $
+      withStore $ \folder -> do
+        let missingFile = folder </> nameOf 1 ".idx"
+            unreadable = folder </> nameOf 1 ".dir"
+        removeFile missingFile
+        removeFile unreadable
+        createDirectory unreadable
+        damaged <- mapM (\suffix -> damage folder suffix flipLast) [".run", ".keys"]
+        result <- verify folder
+        forM_ [missingFile, unreadable, showVerifyFailure (DamagedFiles damaged)] $ \words' ->
+          result `shouldSatisfy` cannotFor words'
     it "cannot verify an array or slots shorter than their counts" $
       forM_ [("blocks.arr", arrayBytes), ("spenders.slt", slotBytes)] $ \(name, whole) -> withStore $ \folder -> do
         BS.writeFile (folder </> name) (BS.dropEnd 1 whole)
@@ -98,12 +112,37 @@ spec = do
       withStore $ \folder -> do
         let writer = forM_ [2 .. 300] $ \generation -> do
               commit folder generation
-              forM_ summed $ \suffix -> removeFile (folder </> nameOf (generation - 1) suffix)
+              deleteFiles folder (generation - 1)
             checkUntilDone running = do
               ended <- poll running
               verify folder >>= (`shouldSatisfy` isWhole)
               maybe (checkUntilDone running) (const (wait running)) ended
         withAsync writer checkUntilDone
+    it "starts over when the files that it was to open are deleted by a commit" $
+      withStore $ \folder -> do
+        calls <- newIORef []
+        verifyNamed (folder </> "manifest") (during calls folder (\generation -> commit folder (generation + 1) >> deleteFiles folder generation) [1])
+          `shouldReturn` Right (wholeOf 2)
+        nub <$> readIORef calls `shouldReturn` [1, 2]
+        filesOpenIn folder `shouldReturn` []
+    it "starts over when a damaged file is no longer one of the folder's" $
+      withStore $ \folder -> do
+        _ <- damage folder ".run" flipLast
+        calls <- newIORef []
+        verifyNamed (folder </> "manifest") (during calls folder (\generation -> commit folder (generation + 1)) [1])
+          `shouldReturn` Right (wholeOf 2)
+        nub <$> readIORef calls `shouldReturn` [1, 2]
+        filesOpenIn folder `shouldReturn` []
+    it "ends beside commits that keep a damaged file, and reports it" $
+      withStore $ \folder -> do
+        damaged <- damage folder ".run" flipLast
+        calls <- newIORef []
+        -- Each manifest names the files of generation 1, as a fold's names
+        -- the base tiers of the one before
+        let kept _ = Named {summed = [(folder </> nameOf 1 suffix, checksumBytes (contentOf 1 suffix)) | suffix <- summedSuffixes], plain = []}
+        verifyNamed (folder </> "manifest") (fmap kept . during calls folder (\generation -> commit folder (generation + 1)) [1 ..])
+          `shouldReturn` Left (DamagedFiles [damaged])
+        filesOpenIn folder `shouldReturn` []
     it "closes every file, whatever it finds" $
       withStore $ \folder -> do
         _ <- verify folder
@@ -118,7 +157,7 @@ spec = do
     it "gives nothing for a whole file, and both checksums for a damaged one" $
       withStore $ \folder -> do
         let path = folder </> nameOf 1 ".run"
-        checksum <- checksumBytes (contentOf 1 ".run")
+            checksum = checksumBytes (contentOf 1 ".run")
         checkFile path checksum `shouldReturn` Nothing
         damaged <- damage folder ".run" flipLast
         checkFile path checksum `shouldReturn` Just damaged
@@ -133,6 +172,32 @@ spec = do
                      "/d/b.idx is damaged: its checksum is 0000000000000004, and the manifest says 0000000000000003"
                    ]
 
+-- | What the manifest of a folder names, for 'verifyNamed'. While it is
+-- decoded, at the generations given, the folder changes: what a program
+-- beside the check does between the read of the manifest and the opening of
+-- its files. Notes the generation of each call.
+during :: IORef [Word64] -> FilePath -> (Word64 -> IO ()) -> [Word64] -> ByteString -> Either String Named
+during calls folder change generations text = unsafePerformIO $ do
+  manifest <- either (fail . show) pure (decodeManifest text)
+  modifyIORef calls (<> [manifest.generation])
+  when (manifest.generation `elem` takeWhile (<= manifest.generation) generations) $ change manifest.generation
+  pure $
+    Right
+      Named
+        { summed =
+            concat [[(folder </> fileNameText e.file, e.checksum), (folder </> fileNameText e.directory, e.directoryChecksum)] | e <- manifest.indexes]
+              <> concat [[(folder </> fileNameText e.file, e.checksum), (folder </> fileNameText e.keys, e.keysChecksum)] | e <- manifest.runs],
+          plain = []
+        }
+
+-- | What is found of whole files of a generation.
+wholeOf :: Word64 -> Verified
+wholeOf generation = Verified {files = 4, bytes = fromIntegral (sum (map (BS.length . contentOf generation) summedSuffixes))}
+
+-- | Deletes the files with a checksum of a generation.
+deleteFiles :: FilePath -> Word64 -> IO ()
+deleteFiles folder generation = forM_ summedSuffixes $ \suffix -> removeFile (folder </> nameOf generation suffix)
+
 -- | Whether every file was found whole.
 isWhole :: Either VerifyFailure Verified -> Bool
 isWhole = either (const False) (const True)
@@ -145,8 +210,8 @@ cannotFor words' = \case
 
 -- | The suffixes of the files with a checksum, in the order of the
 -- manifest.
-summed :: [String]
-summed = [".idx", ".dir", ".run", ".keys"]
+summedSuffixes :: [String]
+summedSuffixes = [".idx", ".dir", ".run", ".keys"]
 
 -- | The name of a file with a checksum, of a generation.
 nameOf :: Word64 -> String -> FilePath
@@ -172,9 +237,7 @@ damage folder suffix change = do
   let path = folder </> nameOf 1 suffix
       whole = contentOf 1 suffix
   BS.writeFile path (change whole)
-  wanted <- checksumBytes whole
-  found <- checksumBytes (change whole)
-  pure Damaged {file = path, wanted = wanted, found = found}
+  pure Damaged {file = path, wanted = checksumBytes whole, found = checksumBytes (change whole)}
 
 -- | A folder of generation 1: an array, slots, an index and a run.
 withStore :: (FilePath -> IO a) -> IO a
@@ -188,14 +251,10 @@ withStore action = withFolder $ \folder -> do
 -- that names them over the one before, as a fold does.
 commit :: FilePath -> Word64 -> IO ()
 commit folder generation = do
-  forM_ summed $ \suffix -> BS.writeFile (folder </> nameOf generation suffix) (contentOf generation suffix)
+  forM_ summedSuffixes $ \suffix -> BS.writeFile (folder </> nameOf generation suffix) (contentOf generation suffix)
   let sumOf = checksumBytes . contentOf generation
       name' = named . nameOf generation
-  indexSum <- sumOf ".idx"
-  directorySum <- sumOf ".dir"
-  runSum <- sumOf ".run"
-  keysSum <- sumOf ".keys"
-  let manifest =
+      manifest =
         Manifest
           { generation = generation,
             seed = theSeed,
@@ -213,8 +272,8 @@ commit folder generation = do
                     fingerprint = 2,
                     payload = 4,
                     count = 1,
-                    checksum = indexSum,
-                    directoryChecksum = directorySum,
+                    checksum = sumOf ".idx",
+                    directoryChecksum = sumOf ".dir",
                     seeded = True
                   }
               ],
@@ -226,8 +285,8 @@ commit folder generation = do
                     keys = name' ".keys",
                     keySize = 4,
                     count = 1,
-                    checksum = runSum,
-                    keysChecksum = keysSum
+                    checksum = sumOf ".run",
+                    keysChecksum = sumOf ".keys"
                   }
               ],
             tags = []

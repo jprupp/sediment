@@ -8,8 +8,9 @@
 -- or without; the folder opens to the files of one of its manifests, a
 -- replay of the steps gives the reads of the model, and a view taken
 -- before reads the same throughout. A damaged file: the fold or the join
--- that would read it fails, names it and changes nothing. Test 4: a join gives each key its
--- base and recent values combined, and drops the keys that are gone.
+-- that would read it fails, names it and changes nothing, also once a good
+-- file is at its path. Test 4: a join gives each key its base and recent
+-- values combined, and drops the keys that are gone.
 module Sediment.SettleSpec (spec) where
 
 import Control.Concurrent (ThreadId, forkIO, getNumCapabilities)
@@ -32,6 +33,7 @@ import Sediment.File (File (..))
 import Sediment.Folder (withFolder)
 import Sediment.Handle
 import Sediment.HandleSpec hiding (spec)
+import Sediment.Manifest (fileNameText)
 import Sediment.Manifest.Typed (IndexEntry (..), Manifest (..), RunEntry (..), Tier (..), decodeManifest)
 import Sediment.Run (keysEnd)
 import Sediment.RunRecord (runRecordAt)
@@ -211,28 +213,50 @@ spec = do
     forM_ [("ids", [".1.idx", ".1.dir"]), ("last", [".1.run", ".1.keys"]), ("acts", [".1.run", ".1.keys"])] $ \(name, suffixes) ->
       forM_ (map (fileOf name) suffixes) $ \file ->
         it ("stop a fold that would read a damaged " <> file) $ withFolder $ \folder -> do
-          let steps = take 9 (fixedSteps 0)
+          -- The recent tier of the index has 2 buckets
+          let steps = take 9 bulkSteps
           withOpen folder schema options $ \sediment -> do
             mapM_ (pushed sediment >=> release) (take 7 steps)
             maintain sediment `shouldReturn` Right (Folded 2)
-            mapM_ (pushed sediment >=> release) (drop 7 steps)
-            stopsAtDamage folder sediment file
-            -- With the byte as it was, the same fold goes through
+          good <- damage folder file
+          withOpen folder schema options $ \sediment -> do
+            mapM_ (pushed sediment >=> release) (drop 2 steps)
+            stopsAtDamage folder sediment file good
+          -- Opened with the good file, the same fold goes through
+          withOpen folder schema options $ \sediment -> do
+            mapM_ (pushed sediment >=> release) (drop 2 steps)
             maintain sediment `shouldReturn` Right (Folded 2)
             readsAre sediment (modelOf steps)
     forM_ [("ids", [".idx", ".dir"]), ("last", [".run", ".keys"]), ("acts", [".run", ".keys"])] $ \(name, suffixes) ->
       forM_ [fileOf name (tier <> suffix) | tier <- [".0", ".1"], suffix <- suffixes] $ \file ->
         it ("stop a join that would read a damaged " <> file) $ withFolder $ \folder -> do
           let contents
-                | name == "ids" = emptyContents {indexEntries = Map.fromList [(name, [[(key, BS.drop 3 key <> "b")], [(key, BS.drop 3 key <> "r")]])]}
+                | name == "ids" = emptyContents {indexEntries = Map.fromList [(name, [entriesOf 0, entriesOf 1])]}
                 | otherwise = emptyContents {runRecords = Map.fromList [(name, [[("\0\0", "Sa"), ("\0\1", "Sb")], [("\0\1", "Ac")]])]}
-              key = idKey 1
+              -- A tier of 2 buckets: a key of both tiers, and 300 of its own
+              entriesOf tier = (idKey 1, BS.pack [1, tier]) : [(BS.pack [1, tier, high, low], BS.pack [low, tier]) | (high, low) <- take 300 [(h, l) | h <- [0 ..], l <- [0 .. 255]]]
           seed <- maybe (fail "seed") pure (seedFromBytes (BS.replicate 16 7))
           _ <- writeFolder folder schema options.keep seed contents
+          good <- damage folder file
+          withOpen folder schema options {joinAbove = 0} $ \sediment -> stopsAtDamage folder sediment file good
           withOpen folder schema options {joinAbove = 0} $ \sediment -> do
-            stopsAtDamage folder sediment file
             untilIdle (maintain sediment) `shouldReturn` Right [Joined name]
             readsAre sediment Model {files = contents, steps = []}
+    -- The fold reads the records from the file, and the table from memory
+    it "stop a fold when the records change while the folder is open, and not when the file of the table does" $ withFolder $ \folder -> do
+      let steps = take 9 (fixedSteps 0)
+          records = fileOf "last" ".1.run"
+      withOpen folder schema options $ \sediment -> do
+        mapM_ (pushed sediment >=> release) (take 7 steps)
+        maintain sediment `shouldReturn` Right (Folded 2)
+        mapM_ (pushed sediment >=> release) (drop 7 steps)
+        good <- damage folder records
+        maintain sediment >>= (`shouldSatisfy` isDamaged (folder </> records))
+        BS.writeFile (folder </> records) good
+        _ <- damage folder (fileOf "last" ".1.keys")
+        maintain sediment `shouldReturn` Right (Folded 2)
+        readsAre sediment (modelOf steps)
+      verify folder >>= (`shouldSatisfy` either (const False) (const True))
 
   describe "a crash in a fold or a join (test 2)" $ do
     modifyMaxSuccess (const 10) $
@@ -388,28 +412,55 @@ validStep branch model raw =
 
 -- * Helpers
 
--- | Changes the last byte of a file of an open folder, and checks that
--- upkeep, called twice, fails and names the file; that the folder holds
--- the same files with the same bytes; and that the reads are the same.
--- Then puts the byte back.
-stopsAtDamage :: FilePath -> Sediment -> FilePath -> Expectation
-stopsAtDamage folder sediment file = do
+-- | Changes a file so that it still opens: the last byte of the records;
+-- the last key of a table of first keys; an offset of a directory, by one
+-- record. Gives the bytes that it had.
+damage :: FilePath -> FilePath -> IO ByteString
+damage folder file = do
+  good <- BS.readFile (folder </> file)
+  manifest <- BS.readFile (folder </> "manifest") >>= either (fail . show) pure . decodeManifest
+  let raised at = BS.take at good <> BS.map (+ 1) (BS.take 1 (BS.drop at good)) <> BS.drop (at + 1) good
+      number at = BS.foldl' (\n byte -> n * 256 + fromIntegral byte) 0 (BS.take 5 (BS.drop at good)) :: Int
+      stored n = BS.pack [fromIntegral (n `div` 256 ^ power) | power <- [4, 3 .. 0 :: Int]]
+      records = sum [e.fingerprint + e.payload | e <- manifest.indexes, fileNameText e.directory == file]
+      movable = [at | at <- [5, 10 .. BS.length good - 10], number at + records <= number (at + 5)]
+  bad <- case movable of
+    -- An entry is a key of 2 bytes and an offset of 6
+    _ | ".keys" `isSuffixOf` file -> pure (raised (BS.length good - 7))
+    at : _ | ".dir" `isSuffixOf` file -> pure (BS.take at good <> stored (number at + records) <> BS.drop (at + 5) good)
+    _ | ".dir" `isSuffixOf` file -> fail (file <> " has no offset to move")
+    _ -> pure (raised (BS.length good - 1))
+  BS.writeFile (folder </> file) bad
+  pure good
+
+-- | Checks an open folder with a file that was damaged before it was
+-- opened, whose good bytes are given: upkeep, called twice, fails and
+-- names the file; the folder holds the same files with the same bytes; and
+-- the reads are the same. Then the good file is renamed over the damaged
+-- one, as a restore does: the handle still has the damaged bytes, so all
+-- of that stays.
+stopsAtDamage :: FilePath -> Sediment -> FilePath -> ByteString -> Expectation
+stopsAtDamage folder sediment file good = do
   let path = folder </> file
       held = listDirectory folder >>= mapM (\name -> (,) name <$> BS.readFile (folder </> name)) . List.sort
-  good <- BS.readFile path
-  (start, end) <- maybe (fail (file <> " is empty")) pure (BS.unsnoc good)
-  BS.writeFile path (BS.snoc start (end + 1))
-  before' <- held
   seen <- withCurrent sediment (observe sediment)
-  forM_ [1 .. 2 :: Int] $ \_ -> do
-    maintain sediment >>= \case
-      Left (FileDamaged why) -> do
-        why `shouldContain` (path <> " is damaged")
-        why `shouldContain` "build the folder again"
-      other -> expectationFailure ("upkeep on a damaged " <> file <> ": " <> show other)
-    held `shouldReturn` before'
-    withCurrent sediment (observe sediment) `shouldReturn` seen
-  BS.writeFile path good
+  let stops = do
+        before' <- held
+        maintain sediment >>= (`shouldSatisfy` isDamaged path)
+        held `shouldReturn` before'
+        withCurrent sediment (observe sediment) `shouldReturn` seen
+  stops
+  stops
+  BS.writeFile (path <> ".good") good
+  renameFile (path <> ".good") path
+  stops
+
+-- | Whether upkeep stopped at the damage of the file at a path, and says
+-- what to do.
+isDamaged :: FilePath -> Either FoldFailure Maintained -> Bool
+isDamaged path = \case
+  Left (FileDamaged why) -> (path <> " is damaged") `List.isInfixOf` why && "build the folder again" `List.isInfixOf` why
+  _ -> False
 
 readsAre :: Sediment -> Model -> Expectation
 readsAre sediment model = withCurrent sediment $ \view -> firstDifference model <$> observe sediment view `shouldReturn` Nothing
