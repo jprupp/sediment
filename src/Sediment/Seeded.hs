@@ -43,7 +43,7 @@ import Data.ByteString.Internal (unsafeCreate)
 import Data.ByteString.Unsafe (unsafeIndex)
 import Data.Char (digitToInt, intToDigit)
 import Data.Word (Word64, Word8, byteSwap64)
-import Foreign.Ptr (castPtr)
+import Foreign.Ptr (Ptr, castPtr, plusPtr)
 import Foreign.Storable (poke)
 import GHC.ByteOrder (ByteOrder (..), targetByteOrder)
 import Sediment.Key.Unchecked (word64At)
@@ -151,7 +151,9 @@ keyed seed message = word64Bytes (finish (xorV2 (absorb 0 seed message) 0xff))
 -- least significant byte first: reverse each half to compare.) A key of
 -- any length is hashed.
 keyed128 :: Seed -> ByteString -> ByteString
-keyed128 seed message = word64Bytes first <> word64Bytes (finish (xorV1 afterFirst 0xdd))
+keyed128 seed message = unsafeCreate 16 $ \out -> do
+  pokeWord64 out first
+  pokeWord64 (out `plusPtr` 8) (finish (xorV1 afterFirst 0xdd))
   where
     State a0 a1 a2 a3 = absorb 0xee seed message
     afterFirst = sipRound (sipRound (sipRound (sipRound (State a0 a1 (a2 `xor` 0xee) a3))))
@@ -167,7 +169,11 @@ xorV1 (State v0 v1 v2 v3) x = State v0 (v1 `xor` x) v2 v3
 
 -- | The 8 bytes of a number, most significant first.
 word64Bytes :: Word64 -> ByteString
-word64Bytes n = unsafeCreate 8 $ \out -> poke (castPtr out) $ case targetByteOrder of
+word64Bytes n = unsafeCreate 8 (`pokeWord64` n)
+
+-- | Writes the 8 bytes of a number at a place, most significant first.
+pokeWord64 :: Ptr Word8 -> Word64 -> IO ()
+pokeWord64 out n = poke (castPtr out) $ case targetByteOrder of
   LittleEndian -> byteSwap64 n
   BigEndian -> n
 
