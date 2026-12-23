@@ -51,7 +51,10 @@ and this project adheres to the
 - `Sediment.Manifest.Typed`: the manifest of a folder as a value, in version 3
   of the format (generation, seed, keep, step, arrays, slots with stamp and
   bound, indexes and runs by tier, tags), written and read on the line codec of
-  `Sediment.Manifest`, with a reason for each refusal.
+  `Sediment.Manifest`, with a reason for each refusal. `formatName` and
+  `formatVersion` are the name and the version on the first line of each
+  manifest that it writes, for a caller that tells an older folder from a newer
+  one.
 - `Sediment.Schema`: the tables of a folder (arrays, slots, indexes and runs
   with their `combine`), and `Step`, what one block adds to them.
 - `Sediment.Recent`: the recent layer as an immutable value on the floor of the

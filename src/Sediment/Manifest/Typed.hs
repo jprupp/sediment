@@ -71,6 +71,10 @@ module Sediment.Manifest.Typed
     RunEntry (..),
     Tier (..),
 
+    -- * The format
+    formatName,
+    formatVersion,
+
     -- * Writing and reading
     encodeManifest,
     decodeManifest,
@@ -172,11 +176,14 @@ data RunEntry = RunEntry
   }
   deriving (Eq, Show)
 
--- | The name of the format.
+-- | The name of the format: the first word of a manifest.
 formatName :: ByteString
 formatName = "sediment-manifest"
 
--- | The version that this module writes and reads.
+-- | The version of the format that 'encodeManifest' writes and
+-- 'decodeManifest' reads: the second word of a manifest. A manifest of
+-- any other version is refused with 'OtherVersion', so a caller that
+-- compares the two can tell an older folder from a newer one.
 formatVersion :: Int
 formatVersion = 3
 
