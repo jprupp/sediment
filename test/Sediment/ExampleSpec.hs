@@ -49,6 +49,7 @@ example folder = do
   pure answer
 
 spec :: Spec
-spec = describe "the example of Sediment" $
-  it "reads the newest value of a key" $
-    withFolder example `shouldReturn` Just "twelve"
+spec =
+  describe "the example of Sediment" $
+    it "reads the newest value of a key" $
+      withFolder example `shouldReturn` Just "twelve"
