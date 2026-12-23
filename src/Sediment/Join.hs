@@ -9,12 +9,12 @@
 -- Stability   : experimental
 -- Portability : POSIX
 --
--- The two tiers of a sorted kind, and what the join of the two into a
+-- The two tiers of a sorted run, and what the join of the two into a
 -- new base needs.
 --
 -- == The problem
 --
--- Each fold writes the recent run of a kind again, whole: it holds all
+-- Each fold writes the recent run of a table again, whole: it holds all
 -- the blocks since the last base, and a fold takes longer each day. A
 -- new base that holds the base and the recent run makes the recent run
 -- empty again. It must be written beside the readers, which go on
@@ -64,7 +64,7 @@ data Sorted = Sorted
     file :: !(File IO)
   }
 
--- | The sorted runs of one kind: the large base, which a first build or
+-- | The sorted runs of one table: the large base, which a first build or
 -- a join writes, and the recent run, which each fold writes again with
 -- the blocks of the folds since the base. A lookup reads both, the
 -- recent run first: its records are the newer ones.
@@ -83,7 +83,7 @@ instance Exception Defect
 
 -- | Where the records of keys start in a sorted run, or would start,
 -- after 0 and before the end of the file: the bounds of the parts that
--- the keys cut. The keys are in order. A kind without a recent run has
+-- the keys cut. The keys are in order. A table without a recent run has
 -- none: every bound is 0. The function gives the size of the record at
 -- an offset of a block, as 'Sediment.Run.bytesBelow' needs it.
 placesOf :: Int -> (ByteString -> Int -> Int) -> Maybe Sorted -> [ByteString] -> IO [Int]
@@ -103,7 +103,7 @@ placesOf keySize sizeAt sorted keys = case sorted of
 spans :: [Int] -> [Span]
 spans places = zipWith (\from to -> Span {offset = from, size = to - from}) places (drop 1 places)
 
--- | The bytes of a part of a sorted run: none for a kind without a
+-- | The bytes of a part of a sorted run: none for a table without a
 -- recent run. A file that ends before the part is a t'Defect'.
 readSpan :: Maybe Sorted -> Span -> IO ByteString
 readSpan Nothing _ = pure BS.empty

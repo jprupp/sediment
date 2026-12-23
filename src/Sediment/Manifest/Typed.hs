@@ -13,7 +13,7 @@
 -- The manifest of a sediment folder as a value, in version 3 of the
 -- format, on the line codec of "Sediment.Manifest". It names every file
 -- of the folder with the counts of its records, and the one step that the
--- files end at. Its rename is the one commit of a fold.
+-- files end at. Its rename is the one commit of a fold or a join.
 --
 -- == The format
 --

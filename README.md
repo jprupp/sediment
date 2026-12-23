@@ -2,10 +2,10 @@
 
 Sediment holds the pieces of a store for data that is mostly added and
 seldom changed, such as the index of a block chain. It keeps the data in flat
-files on the drive and a little of it in memory. There is no log and no
-compaction. A writer adds records at the end of its files, folds a small
-recent layer into a large sorted base now and then, and commits by renaming
-one text file, the manifest.
+files on the drive and a little of it in memory. There is no log to replay.
+A writer adds records at the end of its files, folds a small recent layer
+into a large sorted base now and then, and commits by renaming one text
+file, the manifest. Words with a special meaning here (folder, step, layer, fold, join, manifest, view) are defined in "Words used".
 
 It was moved out of [haskoin-indexer](https://github.com/jprupp/haskoin-indexer),
 which serves the Bitcoin block chain from it. It knows nothing of Bitcoin.
@@ -20,9 +20,38 @@ which serves the Bitcoin block chain from it. It knows nothing of Bitcoin.
 | settled | In the files. The manifest names the newest settled step; the layer holds the steps above it. |
 | fold | The upkeep that writes the oldest steps of the layer to the files, once the layer holds `keep + foldEvery` steps, so that `keep` stay. A reorganisation deeper than `keep` steps cannot be undone: build the store again. |
 | join | The upkeep that merges the small recent tier of a keyed table into a new base, once it passes `joinAbove` bytes. |
+| table | A named set of records in a folder. There are four kinds: *arrays* (records of one size, only ever added), *slots* (records of one size, added empty and filled once), *indexes* (a key gives a few candidate records) and *runs* (records sorted by a key of one size). |
+| tier | A keyed table (an index or a run) has two: a large *base*, written by the first build and by a join, and a small *recent* tier, written again by each fold. |
+| generation | A number in the manifest that rises with each commit. The files of an index or a run carry the generation that wrote them, as in `txids.397.idx`. |
+| undo list | The file `undo`, which a fold writes before it fills slots in place, so that a start after a crash can set those fills back to empty. |
 | manifest | One text file that names the files in use and the settled step. Renaming a new one over the old is the only commit. |
 | view | An unchanging picture: the files of one manifest and one value of the layer. A reader takes one, answers from it alone and lets it go. |
 | stamp, bound | A slot is added empty and filled once, later, in place. A filled slot starts with a stamp that grows with age. A table of slots has a bound that only rises, and a view takes a slot as filled only if its stamp is below the bound of the view. A fold fills slots at or above the old bound, so no view sees a fill that did not commit. |
+
+## The manifest
+
+The file `manifest` in the folder is text: a first line `sediment-manifest 3`,
+then one line for each fact, then a line `end`. A writer makes the next one as
+`manifest.new`, syncs it and renames it over `manifest`. These lines are
+written in this order (a reader takes them in any order):
+
+| Line | Fields |
+| --- | --- |
+| `generation N` | The generation of the manifest. |
+| `seed HEX` | 32 digits of lower-case hex: the secret seed of the seeded indexes. |
+| `keep N` | The `keep` of the folder's options. A folder opened with another `keep` is refused. |
+| `step HEIGHT HASH` | The settled step; left out for a folder with no step yet. |
+| `array NAME FILE RECORD-SIZE COUNT` | An array. |
+| `slots NAME FILE RECORD-SIZE stamp STAMP-SIZE COUNT bound BOUND` | A table of slots. |
+| `index NAME TIER INDEX-FILE DIRECTORY-FILE BUCKET-BITS FINGERPRINT PAYLOAD COUNT INDEX-CHECKSUM DIRECTORY-CHECKSUM [seeded]` | One tier of an index. |
+| `run NAME TIER FILE KEYS-FILE KEY-SIZE COUNT CHECKSUM KEYS-CHECKSUM` | One tier of a run. |
+| `tag KEY VALUE` | A word that the user of the folder keeps with it. |
+
+The file names are `NAME.arr`, `NAME.slt`, `NAME.G.idx` with `NAME.G.dir`, and
+`NAME.G.run` with `NAME.G.keys`, where `G` is the generation. A name is made of
+ASCII letters, digits, `-` and `_`. A manifest with no `end`, a missing
+`generation`, `seed` or `keep` line, a line it does not know, a name twice or a
+number out of its range is refused, as is another version.
 
 ## Checksums
 
@@ -119,17 +148,17 @@ example folder = do
 | `Sediment` | The handle of a folder, and the place to start: open with its recovery, push, rollback, views let go also after an exception, and reads that give the files' answer and the layer's over it. `Sediment.Handle` holds its insides, for the fold. |
 | `Sediment.RunRecord` | A record of a sorted run: its key, the length of its value and the value; an empty value is a key that is gone. |
 | `Sediment.Array` | Records of a fixed size, the record at number N at N × size. |
-| `Sediment.Slots` | Slots of a fixed size filled once in place. Each starts with a stamp, and a view sees only the slots stamped below its bound. The undo list written before the fills lets a start after a crash take back what a fold did not commit. |
-| `Sediment.HashIndex` | A hash index: a key gives the few payloads whose 2-byte fingerprints match in its bucket. The directory of the buckets stays in memory. |
+| `Sediment.Slots` | Slots of a fixed size filled once in place. Each starts with a stamp, and a view sees only the slots stamped below its bound. The undo list, written before the fills, lets a start after a crash take back what a fold did not commit. |
+| `Sediment.HashIndex` | A hash index: a key gives the few payloads whose fingerprints (2 bytes in a large index, more in a small one) match in its bucket. The directory of the buckets stays in memory. |
 | `Sediment.Seeded` | SipHash-2-4 under a random seed, in Haskell (`keyed`, and `keyed128` with 128 bits of output): keys that others can choose go through it before an index cuts them (`Seeded` in `HashIndex`). |
-| `Sediment.Run` | A sorted run: fixed-size records in blocks of 4 kB, and the first key of each block in memory, so that a key takes one read. |
+| `Sediment.Run` | A sorted run: records that start with a key of one size, in blocks of 4 kB at most, and the first key of each block in memory, so that a key takes one read. |
 | `Sediment.Key` | A key compared with the keys inside a string of records, eight bytes at a time. |
-| `Sediment.Packed` | Records of one size sorted in memory, for the tip layer of haskoin-indexer. |
+| `Sediment.Packed` | Records of one size sorted in memory: the tip layer of haskoin-indexer, which is not the recent layer of the handle. |
 | `Sediment.Schema` | The tables of a folder (arrays, slots, indexes, runs with their `combine`) and the `Step` that one block adds to them. |
 | `Sediment.Recent` | The recent layer: the steps above the settled ones as one immutable value, in segments of sorted records merged by size; push, rollback, take-oldest for a fold, and reads that combine the few records of a key. |
 | `Sediment.Settle` | `maintain`: the fold of the oldest steps into the files, and the join of a recent tier into its base. |
-| `Sediment.Fold` | What a fold shares with any store: the recent run written again, and the removal of files that no manifest names. |
-| `Sediment.Join` | Reads of the spans of keys across the base and the recent layer. |
+| `Sediment.Fold` | What a fold shares with any store: a recent run written again from the one before it, and the removal of files that no manifest names. |
+| `Sediment.Join` | What a join of a run needs: the base and the recent tier cut at the same keys, and the parts merged by several threads. |
 | `Sediment.Manifest` | The manifest: lines of words, a version, and the checks of its lines. Its rename is the commit. |
 | `Sediment.Manifest.Typed` | The manifest of a folder as a value, version 3: generation, seed, step, and every array, slots table, index and run with its files, counts and checksums. |
 | `Sediment.Checksum` | XXH64 of a file, read in pieces (about 1 MiB of memory). |

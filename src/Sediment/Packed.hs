@@ -10,7 +10,8 @@
 -- Portability : POSIX
 --
 -- Records of one size, sorted by their bytes, one after the other in one
--- string in memory: the indexes of the tip layer.
+-- string in memory. It is the indexes of the tip layer of haskoin-indexer,
+-- not the recent layer of the handle (module Sediment).
 --
 -- == The problem
 --

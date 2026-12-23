@@ -14,7 +14,7 @@
 -- files. It writes, in this order: its undo list ("Sediment.Slots"); the
 -- records that it adds to the arrays and the slot files, past the counts
 -- of the manifest ("Sediment.Array"); the slots that it fills in place;
--- the new recent run of each sorted kind, under a new name
+-- the new recent tier of each run and index that its steps touch, under a new name
 -- ('writeRecent'); and last the manifest, which is the one commit. Then
 -- it deletes its undo list and the files that the manifest no longer
 -- names ('removeUnnamed').
