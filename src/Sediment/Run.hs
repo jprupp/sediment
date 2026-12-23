@@ -34,6 +34,10 @@
 -- first key is not above the key ('blockOf'), then one read of that block.
 -- A key below the first key of the file needs no read at all.
 --
+-- A range starts with a read of the block of its first key ('blockFrom')
+-- and goes on with reads of several blocks each ('blocksAt'): a short
+-- range costs one read of a block, as a lookup does.
+--
 -- Two cases bend the limit of 4,096 bytes:
 --
 -- * A record that is larger than a block is a block alone. The record of
@@ -125,6 +129,8 @@ module Sediment.Run
     -- * Finding the block of a key
     Span (..),
     blockOf,
+    blockFrom,
+    blocksAt,
     bytesBelow,
     recordsBelow,
 
@@ -655,8 +661,43 @@ data Span = Span
 -- more: see the head of the module.
 blockOf :: FirstKeys -> ByteString -> Maybe Span
 blockOf keys key
-  | count == 0 || startOf 0 == GT = Nothing
-  | otherwise = Just (spanOf (search 0 count))
+  | block < 0 = Nothing
+  | otherwise = Just (spanOf keys block (block + 1))
+  where
+    block = lastNotAbove keys key
+
+-- | The number of the block where the records from a key up start: the
+-- block of the key ('blockOf'), or the first one for a key below the
+-- first key of the file. The last keys of a block are not in the table:
+-- when all of its records are below the key, the next block starts with
+-- the first record that is not.
+blockFrom :: FirstKeys -> ByteString -> Int
+blockFrom keys key = max 0 (lastNotAbove keys key)
+
+-- | So many blocks one after the other, from the one of a number, for a
+-- read of them all at once, with the number of the block after them:
+-- fewer at the end of the file, and 'Nothing' past it. They have
+-- 'blockSize' bytes each at most, all together: where a record larger
+-- than a block makes them more, only the first half of them is given, or
+-- the half of that, down to one block, whatever its size.
+blocksAt :: FirstKeys -> Int -> Int -> Maybe (Span, Int)
+blocksAt keys block many
+  | block >= count = Nothing
+  | otherwise = Just (fitting (max 1 (min many (count - block))))
+  where
+    count = keysBlockCount keys
+    fitting some
+      | some > 1 && whole.size > some * blockSize = fitting (some `div` 2)
+      | otherwise = (whole, block + some)
+      where
+        whole = spanOf keys block (block + some)
+
+-- | The number of the last block whose first key is not above a key, or
+-- -1 when there is none.
+lastNotAbove :: FirstKeys -> ByteString -> Int
+lastNotAbove keys key
+  | count == 0 || startOf 0 == GT = -1
+  | otherwise = search 0 count
   where
     count = keysBlockCount keys
     sought = soughtKey key
@@ -670,10 +711,13 @@ blockOf keys key
       | otherwise = search low middle
       where
         middle = (low + high) `div` 2
-    spanOf block =
-      let offset = entryOffset keys block
-          next = if block + 1 < count then entryOffset keys (block + 1) else keys.end
-       in Span {offset, size = next - offset}
+
+-- | Where the blocks from one number to before another are in the file.
+spanOf :: FirstKeys -> Int -> Int -> Span
+spanOf keys from to = Span {offset, size = next - offset}
+  where
+    offset = entryOffset keys from
+    next = if to < keysBlockCount keys then entryOffset keys to else keys.end
 
 -- | The bytes at the start of whole records, such as a block that
 -- 'blockOf' gives, whose keys are below a key: where the records of the

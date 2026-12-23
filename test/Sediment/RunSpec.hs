@@ -79,6 +79,31 @@ spec = do
     it "finds no block in a file without a record" $
       fmap (`blockOf` hex "0001") (tableOf 2 []) `shouldBe` Right Nothing
 
+  describe "blockFrom" $ do
+    it "gives the number of the block of a key that is in the file" $
+      fmap (`blockFrom` hex "0004") (tableOf 2 fiveRecords) `shouldBe` Right 2
+    it "gives the first block for a key below the first key of the file" $
+      fmap (`blockFrom` hex "0000") (tableOf 2 fiveRecords) `shouldBe` Right 0
+    it "gives the last block for a key above the last key of the file" $
+      fmap (`blockFrom` hex "ffff") (tableOf 2 fiveRecords) `shouldBe` Right 3
+
+  describe "blocksAt" $ do
+    it "gives so many blocks as one place, and the number of the block after them" $
+      -- Two blocks of 4,000 and 200 bytes
+      fmap (\keys -> blocksAt keys 0 2) (tableOf 2 fiveRecords) `shouldBe` Right (Just (Span 0 4200, 2))
+    it "gives fewer blocks at the end of the file" $
+      fmap (\keys -> blocksAt keys 3 16) (tableOf 2 fiveRecords) `shouldBe` Right (Just (Span 9200 10, 4))
+    it "gives half of the blocks when a large record makes them larger than so many of 4,096 bytes" $
+      -- The four blocks have 29,010 bytes, more than 4 × 4,096, and the
+      -- first two of them 7,000
+      fmap (\keys -> blocksAt keys 0 4) (tableOf 2 [("0001", 4000), ("0002", 3000), ("0003", 22000), ("0004", 10)])
+        `shouldBe` Right (Just (Span 0 7000, 2))
+    it "gives one block whole, whatever its size" $
+      fmap (\keys -> blocksAt keys 2 16) (tableOf 2 [("0001", 4000), ("0002", 3000), ("0003", 90000), ("0004", 10)])
+        `shouldBe` Right (Just (Span 7000 90000, 3))
+    it "gives nothing past the last block" $
+      fmap (\keys -> blocksAt keys 4 1) (tableOf 2 fiveRecords) `shouldBe` Right Nothing
+
   describe "fixedKeys" $ do
     it "starts a block every 341 records of 12 bytes, which are 4,092 bytes" $
       -- Records 0, 341 = 0x155 and 682 = 0x2aa, at offsets 0, 4,092 =
