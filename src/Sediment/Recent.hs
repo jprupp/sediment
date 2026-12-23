@@ -112,7 +112,7 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (mapMaybe, maybeToList)
 import Data.Vector.Storable qualified as VS
 import Data.Word (Word32, Word64)
-import Sediment.Key (compareAt)
+import Sediment.Key (compareAt, firstRecordWhere)
 import Sediment.Key.Unchecked (SoughtKey (..), soughtKey, word64At)
 import Sediment.Schema
 import Sediment.Slots (SlotShape (recordSize), emptyStamp, slotShape, stampOf)
@@ -644,10 +644,17 @@ candidates recent name key = valuesOf (known "index" recent.tables.entries name)
 -- older first. 'Nothing' when the layer has no record of the key; an
 -- empty value when the layer deleted it. The handle combines it over
 -- the value in the files.
+--
+-- For many keys, apply it to the layer and the name once: the name is
+-- looked up then, and not for each key.
 find :: Recent -> Name -> ByteString -> Maybe ByteString
-find recent name key = case valuesOf (known "run" recent.tables.records name) key of
+find recent name = \key -> case valuesOf tables key of
   [] -> Nothing
-  value : values -> Just (List.foldl' ((runOf recent name).combine key) value values)
+  value : values -> Just (List.foldl' (combine key) value values)
+  where
+    tables = known "run" recent.tables.records name
+    combine = (runOf recent name).combine
+{-# INLINE find #-}
 
 -- | The keys of a run in the layer from a key up, in key order, each
 -- with its records combined, older first; an empty value is a key that
@@ -731,31 +738,33 @@ recordAt table i =
   Rec
     { key = BS.take table.keySize raw,
       height = word32Of (BS.take 4 (BS.drop table.keySize raw)),
-      value = BS.drop (table.keySize + 4) raw
+      value = valueAt table i
     }
   where
     start = recordStart table i
     raw = BS.take (table.ends VS.! i - start) (BS.drop start table.bytes)
 
+-- | The value of a record of a table, which must have it, as in
+-- 'recordStart'.
+valueAt :: Table -> Int -> ByteString
+valueAt table i = BS.drop (recordStart table i + table.keySize + 4) (BS.take (VS.unsafeIndex table.ends i) table.bytes)
+
 -- | The rank of the first record whose key is not below the one sought.
 lowerBound :: Table -> SoughtKey -> Int
 lowerBound table sought = case table.index of
-  Just Buckets {first, final, width, ranks}
-    | long && sought.start < first -> 0
-    | long && sought.start > final -> tableSize table
-    | long -> go (rankAt ranks bucket) (rankAt ranks (bucket + 1))
-    where
-      bucket = fromIntegral ((sought.start - first) `shiftR` width)
-  _ -> go 0 (tableSize table)
+  Just buckets | BS.length sought.bytes >= 8 -> inBuckets buckets
+  _ -> between 0 (tableSize table)
   where
-    long = BS.length sought.bytes >= 8
-    rankAt ranks bucket = fromIntegral (VS.unsafeIndex ranks bucket)
-    go low high
-      | low >= high = low
-      | compareAt table.keySize table.bytes (recordStart table middle) sought == LT = go (middle + 1) high
-      | otherwise = go low middle
+    between = firstRecordWhere (/= LT) table.keySize table.bytes (recordStart table) sought
+    inBuckets Buckets {first, final, width, ranks}
+      | sought.start < first = 0
+      | sought.start > final = tableSize table
+      -- For a bucket with no record the two ranks are the same: no key is
+      -- looked at
+      | otherwise = between (rankAt bucket) (rankAt (bucket + 1))
       where
-        middle = (low + high) `div` 2
+        bucket = fromIntegral ((sought.start - first) `shiftR` width)
+        rankAt = fromIntegral . VS.unsafeIndex ranks
 
 recordsFrom :: Table -> Int -> [Rec]
 recordsFrom table rank = map (recordAt table) [rank .. tableSize table - 1]
@@ -767,15 +776,20 @@ allRecords table = recordsFrom table 0
 valuesOf :: [Table] -> ByteString -> [ByteString]
 valuesOf tables key = List.foldl' (\newer table -> keyValues table sought <> newer) [] tables
   where
-    sought = soughtKey key
+    !sought = soughtKey key
 
 -- | The values of a key in a table, oldest first.
 keyValues :: Table -> SoughtKey -> [ByteString]
-keyValues table sought = go (lowerBound table sought)
-  where
-    go i
-      | i < tableSize table && compareAt table.keySize table.bytes (recordStart table i) sought == EQ = (recordAt table i).value : go (i + 1)
-      | otherwise = []
+keyValues table sought = valuesFrom table sought (lowerBound table sought)
+
+-- | The values of the records from a rank up that have a key, oldest
+-- first. A function of its own, so that a table without the key, which is
+-- what most reads find, costs no object of the heap.
+valuesFrom :: Table -> SoughtKey -> Int -> [ByteString]
+valuesFrom table sought !rank
+  | rank < tableSize table && compareAt table.keySize table.bytes (recordStart table rank) sought == EQ =
+      let !value = valueAt table rank in value : valuesFrom table sought (rank + 1)
+  | otherwise = []
 
 -- | Records of an older and a newer list, by key, then by step; on a tie
 -- the older first.
