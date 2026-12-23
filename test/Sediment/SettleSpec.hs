@@ -130,7 +130,7 @@ spec = do
       forM_ [1 .. 2 :: Int] $ \_ ->
         maintain sediment >>= \case
           Left (FoldFailure why) -> why `shouldContain` "the files are ahead of the handle"
-          Right done -> expectationFailure ("upkeep on files ahead of the handle: " <> show done)
+          other -> expectationFailure ("upkeep on files ahead of the handle: " <> show other)
       mapM_ (pushed sediment >=> release) (drop 7 steps)
       readsAre sediment (modelOf steps)
       -- The process ends here
