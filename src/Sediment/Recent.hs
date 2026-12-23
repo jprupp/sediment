@@ -39,14 +39,14 @@
 -- but the newest few.
 --
 -- __The bound.__ Newest first, every segment but the oldest covers fewer
--- steps than the one below it. A push keeps this: 'settle' merges the
+-- steps than the one below it. A push keeps this: @settle@ merges the
 -- two newest until the newest is the smaller, and leaves the older pairs
 -- alone. A rollback drops the newest segments and shrinks the one left
 -- newest, which stays smaller than the one below it. A take-oldest drops
 -- the oldest segments and shrinks the one left oldest, which the rule
 -- leaves free. So the newest @k - 1@ of @k@ segments cover distinct
 -- counts, at least @1 + 2 + ... + (k - 1)@ steps, and the oldest at
--- least one: @k@ segments hold at least @1 + k(k-1)/2@ steps. 116 steps
+-- least one: @k@ segments hold at least @1 + k(k-1)\/2@ steps. 116 steps
 -- are at most 15 segments; with pushes alone the sizes are a binary
 -- counter's, at most 7.
 --
