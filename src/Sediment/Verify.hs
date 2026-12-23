@@ -45,6 +45,10 @@ module Sediment.Verify
     verify,
     showVerifyFailure,
 
+    -- * A folder with a manifest of its own
+    Named (..),
+    verifyNamed,
+
     -- * One file
     checkFile,
   )
@@ -114,19 +118,37 @@ showVerifyFailure = \case
 -- running program). It reads the files whole, one after the other, 1 MiB
 -- at a time.
 verify :: FilePath -> IO (Either VerifyFailure Verified)
-verify folder = readManifest >>= either cannot against
+verify folder = verifyNamed path $ \text -> case decodeManifest text of
+  Left (OtherVersion version) -> Left ("it is of version " <> show version <> " of the format, which this program does not read")
+  Left (Malformed why) -> Left why
+  Right manifest -> Right Named {summed = checksummed folder manifest, plain = counted folder manifest}
   where
     path = folder </> manifestName
+
+-- | The files that a manifest names, by their paths.
+data Named = Named
+  { -- | the files that never change once written, and their checksums
+    summed :: ![(FilePath, Checksum)],
+    -- | the files that change in place, and the least size of each
+    plain :: ![(FilePath, Expected)]
+  }
+
+-- | 'verify' for a program that keeps a manifest of its own: from the
+-- path of the manifest, and what its bytes name, or why they do not
+-- decode. What the head of the module says of a running program must hold
+-- for its files too: the manifest is replaced in one rename, and no file
+-- in 'summed' is written again under the same name.
+verifyNamed :: FilePath -> (ByteString -> Either String Named) -> IO (Either VerifyFailure Verified)
+verifyNamed path named = readManifest >>= either cannot against
+  where
     cannot = pure . Left . CannotVerify
     readManifest = either (\e -> Left (show (e :: IOException))) Right <$> try (BS.readFile path)
     against :: ByteString -> IO (Either VerifyFailure Verified)
-    against text = case decodeManifest text of
-      Left (OtherVersion version) -> cannot (path <> ": it is of version " <> show version <> " of the format, which this program does not read")
-      Left (Malformed why) -> cannot (path <> ": " <> why)
-      Right manifest -> do
-        let sums = checksummed folder manifest
-            parts = [(name, AtLeast 0) | (name, _) <- sums] <> counted folder manifest
-        outcome <- bracket (openParts parts) (mapM_ (mapM_ (closeFd . fst))) (traverse (compareAll . zip sums))
+    against text = case named text of
+      Left why -> cannot (path <> ": " <> why)
+      Right files -> do
+        let parts = [(name, AtLeast 0) | (name, _) <- files.summed] <> files.plain
+        outcome <- bracket (openParts parts) (mapM_ (mapM_ (closeFd . fst))) (traverse (compareAll . zip files.summed))
         case outcome of
           Right result -> pure result
           Left (name, why) ->
