@@ -371,7 +371,9 @@ genTable = do
   count <- chooseInt (0, 20)
   grown <- chooseInt (0, 10)
   marks <- vectorOf count (frequency [(1, Just <$> choose (0, 99)), (2, pure Nothing)])
-  let free = [fromIntegral i | (i, Nothing) <- zip [0 :: Int ..] marks] <> [fromIntegral count .. fromIntegral (count + grown) - 1]
+  -- The new slots are counted as 'Int': as 'Word64', the last one of none
+  -- (count and grown both 0) is 2^64 - 1, and the list has no end
+  let free = map fromIntegral ([i | (i, Nothing) <- zip [0 ..] marks] <> [count .. count + grown - 1])
   picks <- forM free $ \slot -> frequency [(1, (\stamp -> Just (slot, filledRecord spenders slot stamp)) <$> choose (100, 149)), (1, pure Nothing)]
   cut <- arbitrary
   mask <- frequency [(1, pure 0), (2, chooseInt (1, 255))]
