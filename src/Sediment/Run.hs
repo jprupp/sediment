@@ -146,8 +146,9 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Builder (Builder, byteString, toLazyByteString, word16BE, word32BE)
 import Data.ByteString.Lazy qualified as BL
+import Data.ByteString.Unsafe (unsafeIndex)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
-import Sediment.Key (compareAt, soughtKey)
+import Sediment.Key (compareAt, firstRecordWhere, soughtKey)
 import System.IO (BufferMode (BlockBuffering), Handle, IOMode (WriteMode), hClose, hSetBuffering, openBinaryFile)
 
 -- | The most bytes of a block, unless one key alone has more: 4,096, the
@@ -179,7 +180,7 @@ data FirstKeys = FirstKeys
 
 -- | How many blocks a file has.
 keysBlockCount :: FirstKeys -> Int
-keysBlockCount keys = BS.length keys.entries `div` entrySize keys.keySize
+keysBlockCount keys = BS.length keys.entries `quot` entrySize keys.keySize
 
 -- | The size in bytes of the file of a table.
 keysEnd :: FirstKeys -> Int
@@ -193,11 +194,15 @@ entrySize keySize = keySize + offsetSize
 entryKey :: FirstKeys -> Int -> ByteString
 entryKey keys block = BS.take keys.keySize (BS.drop (block * entrySize keys.keySize) keys.entries)
 
--- | The offset in the file of a block of a table, from 0.
+-- | The offset in the file of a block of a table, from 0. The table must
+-- have the block: this is not checked.
 entryOffset :: FirstKeys -> Int -> Int
-entryOffset keys block =
-  BS.foldl' (\n byte -> n `shiftL` 8 .|. fromIntegral byte) 0 $
-    BS.take offsetSize (BS.drop (block * entrySize keys.keySize + keys.keySize) keys.entries)
+entryOffset keys block = byte 0 `shiftL` 40 .|. byte 1 `shiftL` 32 .|. byte 2 `shiftL` 24 .|. byte 3 `shiftL` 16 .|. byte 4 `shiftL` 8 .|. byte 5
+  where
+    start = block * entrySize keys.keySize + keys.keySize
+    byte at = fromIntegral (unsafeIndex keys.entries (start + at)) :: Int
+    {-# INLINE byte #-}
+{-# INLINE entryOffset #-}
 
 -- | One entry: a key, then the offset of its block.
 entry :: ByteString -> Int -> Builder
@@ -662,7 +667,7 @@ data Span = Span
 blockOf :: FirstKeys -> ByteString -> Maybe Span
 blockOf keys key
   | block < 0 = Nothing
-  | otherwise = Just (spanOf keys block (block + 1))
+  | otherwise = Just $! spanOf keys block (block + 1)
   where
     block = lastNotAbove keys key
 
@@ -695,22 +700,8 @@ blocksAt keys block many
 -- | The number of the last block whose first key is not above a key, or
 -- -1 when there is none.
 lastNotAbove :: FirstKeys -> ByteString -> Int
-lastNotAbove keys key
-  | count == 0 || startOf 0 == GT = -1
-  | otherwise = search 0 count
-  where
-    count = keysBlockCount keys
-    sought = soughtKey key
-    -- How the first key of a block compares with the key
-    startOf block = compareAt keys.keySize keys.entries (block * entrySize keys.keySize) sought
-    -- The last block whose first key is not above the key is from low,
-    -- whose first key is not above it, to before high
-    search low high
-      | high - low <= 1 = low
-      | startOf middle /= GT = search middle high
-      | otherwise = search low middle
-      where
-        middle = (low + high) `div` 2
+lastNotAbove keys key =
+  firstRecordWhere (== GT) keys.keySize keys.entries (* entrySize keys.keySize) (soughtKey key) 0 (keysBlockCount keys) - 1
 
 -- | Where the blocks from one number to before another are in the file.
 spanOf :: FirstKeys -> Int -> Int -> Span
@@ -766,17 +757,8 @@ recordsBelow ::
   ByteString ->
   ByteString ->
   Int
-recordsBelow recordSize key records = go 0 (BS.length records `div` recordSize)
-  where
-    sought = soughtKey key
-    -- The first record of [low, high] whose key is not below the key
-    go :: Int -> Int -> Int
-    go !low !high
-      | low >= high = low
-      | compareAt (BS.length key) records (middle * recordSize) sought == LT = go (middle + 1) high
-      | otherwise = go low middle
-      where
-        middle = (low + high) `div` 2
+recordsBelow recordSize key records =
+  firstRecordWhere (/= LT) (BS.length key) records (* recordSize) (soughtKey key) 0 (BS.length records `quot` recordSize)
 
 -- | Where a file is cut into parts of so many bytes at least, the last
 -- one shorter: the offset and the first key of the block that starts

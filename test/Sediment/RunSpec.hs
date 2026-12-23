@@ -13,6 +13,7 @@ import Data.ByteString.Builder (toLazyByteString, word16BE, word32BE)
 import Data.ByteString.Lazy qualified as BL
 import Data.Either (isLeft)
 import Data.List (nub, sort)
+import Data.Maybe (listToMaybe)
 import Data.Text (Text)
 import Sediment.Folder (withFolder)
 import Sediment.Hex (hex)
@@ -20,7 +21,7 @@ import Sediment.Run
 import System.FilePath ((</>))
 import Test.Hspec
 import Test.Hspec.QuickCheck (modifyMaxSuccess, prop)
-import Test.QuickCheck (Gen, chooseInt, conjoin, counterexample, forAll, frequency, ioProperty, listOf1, (===))
+import Test.QuickCheck (Gen, chooseInt, conjoin, counterexample, elements, forAll, frequency, ioProperty, listOf, listOf1, oneof, vectorOf, (===))
 
 spec :: Spec
 spec = do
@@ -78,6 +79,14 @@ spec = do
         `shouldBe` Right (Just (Span 4000 5200))
     it "finds no block in a file without a record" $
       fmap (`blockOf` hex "0001") (tableOf 2 []) `shouldBe` Right Nothing
+    prop "gives the last block whose first key is not above the key, for keys of any size" $
+      forAll keysAndSought $ \(keySize, keys, sought) ->
+        -- Each record is a block alone, and the block from an offset is
+        -- the one of the record there
+        let placed = zip keys (map (\n -> Span (n * 4096) 4096) [0 ..])
+            expected key = listToMaybe (reverse [place | (first, place) <- placed, first <= key])
+         in fmap (\table -> map (blockOf table) sought) (tableOfKeys keySize [(key, 4096) | key <- keys])
+              === Right (map expected sought)
 
   describe "blockFrom" $ do
     it "gives the number of the block of a key that is in the file" $
@@ -366,6 +375,19 @@ tableOf keySize records = tableOfKeys keySize [(hex key, size) | (key, size) <- 
 -- added one by one.
 tableOfKeys :: Int -> [(ByteString, Int)] -> Either String FirstKeys
 tableOfKeys keySize = firstKeys . foldl (\filling (key, size) -> addRecord key size filling) (noRecords keySize)
+
+-- | A size of keys, sorted keys of this size, and keys of 0 to 20 bytes
+-- to look for, those of the file among them. A third of the long keys
+-- share their first 8 bytes.
+keysAndSought :: Gen (Int, [ByteString], [ByteString])
+keysAndSought = do
+  keySize <- elements [1, 7, 8, 9, 16]
+  keys <- nub . sort . map (BS.take keySize) <$> listOf long
+  others <- listOf1 (BS.take <$> chooseInt (0, 20) <*> long)
+  pure (keySize, keys, keys <> map (<> "\0") keys <> map (BS.dropEnd 1) keys <> others)
+  where
+    long = (<>) <$> oneof [pure (BS.replicate 8 1), few 8, few 8] <*> few 12
+    few size = BS.pack <$> vectorOf size (elements [0, 1, 128, 255])
 
 -- | A record of 12 bytes: a number in 8 bytes, most significant first,
 -- which is its key, then 4 bytes ee.

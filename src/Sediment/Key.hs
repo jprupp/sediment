@@ -17,24 +17,63 @@ module Sediment.Key
   ( SoughtKey,
     soughtKey,
     compareAt,
+    firstRecordWhere,
   )
 where
 
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
-import Data.ByteString.Unsafe (unsafeDrop, unsafeTake)
-import Sediment.Key.Unchecked (SoughtKey (..), soughtKey, word64At)
+import Sediment.Key.Unchecked (SoughtKey (..), compareLong, soughtKey)
 
 -- | How the key of a record compares with a key: the bytes of this size
 -- at this offset, from 0, in these bytes, or fewer where the bytes end.
 -- The order is that of 'compare' on the two strings.
 compareAt :: Int -> ByteString -> Int -> SoughtKey -> Ordering
 compareAt size records at key
-  | size >= 8 && at + size <= BS.length records && BS.length key.bytes >= 8 =
-      case compare (word64At records at) key.start of
-        EQ
-          | size == 8 && BS.length key.bytes == 8 -> EQ
-          | otherwise -> compare (unsafeTake (size - 8) (unsafeDrop (at + 8) records)) (unsafeDrop 8 key.bytes)
-        order -> order
-  | otherwise = compare (BS.take size (BS.drop at records)) key.bytes
+  | size >= 8 && at + size <= BS.length records && BS.length key.bytes >= 8 = compareLong size records at key
+  | otherwise = compareAny size records at key.bytes
 {-# INLINE compareAt #-}
+
+-- | 'compareAt' for keys of any size. It stays a function of its own, so
+-- that a loop holds only a call to it.
+compareAny :: Int -> ByteString -> Int -> ByteString -> Ordering
+compareAny size records !at !bytes = compare (BS.take size (BS.drop at records)) bytes
+{-# NOINLINE compareAny #-}
+
+-- | The first of the records from one rank up to before another whose key
+-- compares with a key as the test wants, or the other rank when none
+-- does. The records are in the order of their keys, so that the test fails
+-- up to some record and holds from it.
+--
+-- The sizes are looked at once, before the search, and not at each step.
+firstRecordWhere ::
+  (Ordering -> Bool) ->
+  -- | the size of a key
+  Int ->
+  ByteString ->
+  -- | where the record of a rank starts in the bytes: later for a later one
+  (Int -> Int) ->
+  SoughtKey ->
+  Int ->
+  Int ->
+  Int
+firstRecordWhere holds size records startOf !sought from to
+  | from >= to = from
+  | size >= 8 && BS.length sought.bytes >= 8 && startOf (to - 1) + size <= BS.length records =
+      firstWhere from to (\rank -> holds (compareLong size records (startOf rank) sought))
+  | otherwise = firstWhere from to (\rank -> holds (compareAny size records (startOf rank) sought.bytes))
+{-# INLINE firstRecordWhere #-}
+
+-- | The first number from one up to before another for which a test
+-- holds, or the other when there is none: a search by halves, for a test
+-- that fails up to some number and holds from it.
+firstWhere :: Int -> Int -> (Int -> Bool) -> Int
+firstWhere from to holds = go from to
+  where
+    go !low !high
+      | low >= high = low
+      | holds middle = go low middle
+      | otherwise = go (middle + 1) high
+      where
+        middle = (low + high) `div` 2
+{-# INLINE firstWhere #-}

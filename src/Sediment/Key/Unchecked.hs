@@ -1,3 +1,4 @@
+{-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE NoFieldSelectors #-}
 
 -- |
@@ -5,10 +6,11 @@
 -- Description : The inside of "Sediment.Key", which checks nothing
 --
 -- For the modules of this library only: the package does not expose it.
--- Whoever calls 'word64At' has checked the offset.
+-- Whoever calls 'word64At' or 'compareLong' has checked the offset.
 module Sediment.Key.Unchecked
   ( SoughtKey (..),
     soughtKey,
+    compareLong,
     word64At,
   )
 where
@@ -16,6 +18,7 @@ where
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Internal (ByteString (BS), accursedUnutterablePerformIO)
+import Data.ByteString.Unsafe (unsafeDrop, unsafeTake)
 import Data.Word (Word64, byteSwap64)
 import Foreign.ForeignPtr (touchForeignPtr)
 import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
@@ -34,6 +37,24 @@ data SoughtKey = SoughtKey
 soughtKey :: ByteString -> SoughtKey
 soughtKey bytes = SoughtKey {start = if BS.length bytes >= 8 then word64At bytes 0 else 0, bytes}
 {-# INLINE soughtKey #-}
+
+-- | How the key of a record compares with a key: the bytes of this size
+-- at this offset. The size is 8 or more, the bytes have all of them, and
+-- the key has 8 bytes or more.
+compareLong :: Int -> ByteString -> Int -> SoughtKey -> Ordering
+compareLong size records at key = case compare (word64At records at) key.start of
+  EQ -> compareRest size records at key.bytes
+  order -> order
+{-# INLINE compareLong #-}
+
+-- | 'compareLong' from the byte 8 of the keys. It stays a function of its
+-- own: inside a loop, GHC would move its tests of the sizes in front of the
+-- loop, as objects of the heap that most searches never look at.
+compareRest :: Int -> ByteString -> Int -> ByteString -> Ordering
+compareRest size records !at !key
+  | size == 8 && BS.length key == 8 = EQ
+  | otherwise = compare (unsafeTake (size - 8) (unsafeDrop (at + 8) records)) (unsafeDrop 8 key)
+{-# NOINLINE compareRest #-}
 
 -- | The 8 bytes at an offset, which the bytes must have, as a number with
 -- its most significant byte first.
