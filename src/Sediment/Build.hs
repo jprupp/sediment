@@ -69,7 +69,6 @@ module Sediment.Build
     addRun,
     addIndex,
     addIndexWith,
-    indexPartBytes,
 
     -- * The commit
     Finish (..),
@@ -345,7 +344,7 @@ addIndex :: Builder -> Name -> [FilePath] -> IO ()
 addIndex = addIndexWith indexPartBytes
 
 -- | 'addIndex' with the most bytes of cut records of a part that is
--- sorted in memory ('indexPartBytes').
+-- sorted in memory (@indexPartBytes@).
 addIndexWith :: Int -> Builder -> Name -> [FilePath] -> IO ()
 addIndexWith partBytes builder name paths = case [spec | spec <- builder.schema.indexes, spec.name == name] of
   [] -> failed builder (NotInSchema name)

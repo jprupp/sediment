@@ -102,6 +102,7 @@ test-suite spec
       Sediment.BuildSpec
       Sediment.CacheFirstSpec
       Sediment.DriveSpec
+      Sediment.ExampleSpec
       Sediment.FileSpec
       Sediment.Folder
       Sediment.FoldSpec

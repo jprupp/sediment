@@ -35,7 +35,6 @@ module Sediment.Packed
   ( Packed,
     recordSize,
     noRecords,
-    packRecords,
     records,
     recordCount,
     packedBytes,
