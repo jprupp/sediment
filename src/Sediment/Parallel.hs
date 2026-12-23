@@ -123,7 +123,7 @@ takeNext (Counter bytes) = IO $ \s -> case fetchAddIntArray# bytes 0# 1# s of
 -- The items first run with their bytes in memory only
 -- ('Sediment.CacheFirst.fromMemory'): in the thread of the caller, or,
 -- for more than 'inThread' items, on as many threads as the runtime has
--- cores ('fromMemoryFirst'). The items whose reads would wait for the
+-- cores (@fromMemoryFirst@). The items whose reads would wait for the
 -- drive then run again, so many at a time (the first argument). In an
 -- attempt of the caller, such an item ends that attempt instead, so that
 -- the caller runs its own parts at once.

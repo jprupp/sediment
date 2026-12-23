@@ -10,7 +10,7 @@
 -- Portability : POSIX
 --
 -- A store of flat files for data that only grows, such as the index of a
--- chain of blocks. The data comes as a list of /steps/, one for each
+-- chain of blocks. The data comes as a list of steps, one for each
 -- block; only the newest steps are ever undone.
 --
 -- == Words used
@@ -20,10 +20,10 @@
 --   process at a time opens it for writing, and it must be on a file
 --   system of the computer itself.
 --
--- [step]: what one block adds to the tables ('Step'): numbered by its
---   height and named by its hash ('StepId'). Steps arrive in order.
+-- [step]: what one block adds to the tables (@Step@): numbered by its
+--   height and named by its hash (@StepId@). Steps arrive in order.
 --
--- [layer]: the /recent layer/, the newest steps, held in memory only. A
+-- [layer]: the recent layer, the newest steps, held in memory only. A
 --   'push' adds a step to it and a 'rollback' takes steps off it. Nothing
 --   is written to the drive for either.
 --
@@ -92,40 +92,38 @@
 -- One run table, @balances@, with a key of 8 bytes. Of two values for a
 -- key, the newer wins:
 --
--- @
--- import Sediment qualified as S
+-- > import Sediment qualified as S
 --
--- schema :: S.Schema
--- schema =
---   S.Schema
---     { S.arrays = [], S.slots = [], S.indexes = [],
---       S.runs = [S.RunSpec {S.name = "balances", S.keySize = 8, S.combine = \\_key _older newer -> newer}]
---     }
+-- > schema :: S.Schema
+-- > schema =
+-- >   S.Schema
+-- >     { S.arrays = [], S.slots = [], S.indexes = [],
+-- >       S.runs = [S.RunSpec {S.name = "balances", S.keySize = 8, S.combine = \_key _older newer -> newer}]
+-- >     }
 --
--- options :: S.Options
--- options = S.Options {S.keep = 100, S.foldEvery = 144, S.joinAbove = 2 * 1024 * 1024 * 1024}
+-- > options :: S.Options
+-- > options = S.Options {S.keep = 100, S.foldEvery = 144, S.joinAbove = 2 * 1024 * 1024 * 1024}
 --
--- -- A step for block @n@ that sets the value of one key.
--- step :: Word -> ByteString -> S.Step
--- step n value =
---   S.Step
---     { S.id = S.StepId {S.height = fromIntegral n, S.hash = "hash" <> value},
---       S.appended = [], S.grown = [], S.fills = [], S.bounds = [],
---       S.entries = [], S.records = [("balances", [("account1", value)])],
---       S.tags = []
---     }
+-- > -- A step for block @n@ that sets the value of one key.
+-- > step :: Word -> ByteString -> S.Step
+-- > step n value =
+-- >   S.Step
+-- >     { S.id = S.StepId {S.height = fromIntegral n, S.hash = "hash" <> value},
+-- >       S.appended = [], S.grown = [], S.fills = [], S.bounds = [],
+-- >       S.entries = [], S.records = [("balances", [("account1", value)])],
+-- >       S.tags = []
+-- >     }
 --
--- example :: FilePath -> IO (Maybe ByteString)
--- example folder = do
---   Right store <- S.open folder schema options
---   Just balances <- pure (S.runTable store "balances")
---   _ <- S.withPushed store (step 0 "ten") (const (pure ()))
---   _ <- S.withPushed store (step 1 "twelve") (const (pure ()))
---   _ <- S.maintain store   -- folds or joins when due; here nothing is
---   answer <- S.withView store (\\view -> S.find view balances "account1")
---   S.close store
---   pure answer   -- Just "twelve"
--- @
+-- > example :: FilePath -> IO (Maybe ByteString)
+-- > example folder = do
+-- >   Right store <- S.open folder schema options
+-- >   Just balances <- pure (S.runTable store "balances")
+-- >   _ <- S.withPushed store (step 0 "ten") (const (pure ()))
+-- >   _ <- S.withPushed store (step 1 "twelve") (const (pure ()))
+-- >   _ <- S.maintain store   -- folds or joins when due; here nothing is
+-- >   answer <- S.withView store (\view -> S.find view balances "account1")
+-- >   S.close store
+-- >   pure answer   -- Just "twelve"
 --
 -- (The same code is compiled and run by @test\/Sediment\/ExampleSpec.hs@.)
 module Sediment
