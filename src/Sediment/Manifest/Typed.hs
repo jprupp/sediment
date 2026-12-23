@@ -10,7 +10,7 @@
 -- Stability   : experimental
 -- Portability : POSIX
 --
--- The manifest of a sediment folder as a value, in version 2 of the
+-- The manifest of a sediment folder as a value, in version 3 of the
 -- format, on the line codec of "Sediment.Manifest". It names every file
 -- of the folder with the counts of its records, and the one step that the
 -- files end at. Its rename is the one commit of a fold.
@@ -18,16 +18,16 @@
 -- == The format
 --
 -- @
--- sediment-manifest 2
+-- sediment-manifest 3
 -- generation 412
 -- seed 6f1c0a…                     16 bytes, 32 digits of lower-case hex
 -- keep 100
 -- step 978084 0000…e5f6            height, hash in lower-case hex; left out for a folder with no step
 -- array blocks blocks.arr 200 978085
 -- slots spenders spenders.slt 8 stamp 4 4038492113 bound 1488907589
--- index txids base txids.397.idx txids.397.dir 23 2 4 1468167077 seeded
--- index txids recent txids.412.idx txids.412.dir 17 2 4 20740512 seeded
--- run addresses base addresses.397.run addresses.397.keys 16 104000000000
+-- index txids base txids.397.idx txids.397.dir 23 2 4 1468167077 91b1c4e80d2f7a36 0c5de2a9b8147f63 seeded
+-- index txids recent txids.412.idx txids.412.dir 17 2 4 20740512 5e0fd1427c9b3a88 d3a6470be19c25f4 seeded
+-- run addresses base addresses.397.run addresses.397.keys 16 104000000000 7af3082c5de1946b 28c9b7f0461ea3d5
 -- tag store-version 35
 -- end
 -- @
@@ -39,9 +39,13 @@
 -- * @step HEIGHT HASH@: at most once.
 -- * @array NAME FILE RECORD-SIZE COUNT@
 -- * @slots NAME FILE RECORD-SIZE stamp STAMP-SIZE COUNT bound BOUND@
--- * @index NAME TIER INDEX-FILE DIRECTORY-FILE BUCKET-BITS FINGERPRINT PAYLOAD COUNT [seeded]@
--- * @run NAME TIER FILE KEYS-FILE KEY-SIZE COUNT@
+-- * @index NAME TIER INDEX-FILE DIRECTORY-FILE BUCKET-BITS FINGERPRINT PAYLOAD COUNT INDEX-CHECKSUM DIRECTORY-CHECKSUM [seeded]@
+-- * @run NAME TIER FILE KEYS-FILE KEY-SIZE COUNT CHECKSUM KEYS-CHECKSUM@
 -- * @tag KEY VALUE@
+--
+-- A checksum is that of a file which is never changed once written
+-- ("Sediment.Checksum"), in 16 digits of lower-case hex. Arrays and slots
+-- have none: a fold adds to them in place.
 --
 -- A tier is @base@ or @recent@. A name is made of ASCII letters, digits,
 -- @-@ and @_@; a file name is one of "Sediment.Manifest" ('fileName'); a
@@ -51,7 +55,7 @@
 -- reads back as the same value.
 --
 -- A manifest is refused when it has no @end@ or no @generation@, @seed@
--- or @keep@ line; when it has a label that version 2 does not know, a
+-- or @keep@ line; when it has a label that version 3 does not know, a
 -- line twice that may be there once, or a name twice (arrays and slots
 -- by name, indexes and runs by name and tier, tags by key); when a number
 -- is not in decimal digits or is out of its range; when the two tiers of
@@ -80,6 +84,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
 import Data.List (group, sort)
 import Data.Word (Word32, Word64)
+import Sediment.Checksum (Checksum, checksumFromHex, checksumHex)
 import Sediment.Manifest
   ( FileName,
     LinesFailure (..),
@@ -136,7 +141,8 @@ data SlotsEntry = SlotsEntry
   }
   deriving (Eq, Show)
 
--- | A hash index of a tier: its two files and its layout.
+-- | A hash index of a tier: its two files, their checksums and its
+-- layout.
 data IndexEntry = IndexEntry
   { name :: !ByteString,
     tier :: !Tier,
@@ -146,19 +152,23 @@ data IndexEntry = IndexEntry
     fingerprint :: !Int,
     payload :: !Int,
     count :: !Word64,
+    checksum :: !Checksum,
+    directoryChecksum :: !Checksum,
     seeded :: !Bool
   }
   deriving (Eq, Show)
 
--- | A sorted run of a tier: its file, the file of its first keys, and
--- the size of its keys.
+-- | A sorted run of a tier: its file, the file of its first keys, their
+-- checksums, and the size of its keys.
 data RunEntry = RunEntry
   { name :: !ByteString,
     tier :: !Tier,
     file :: !FileName,
     keys :: !FileName,
     keySize :: !Int,
-    count :: !Word64
+    count :: !Word64,
+    checksum :: !Checksum,
+    keysChecksum :: !Checksum
   }
   deriving (Eq, Show)
 
@@ -168,7 +178,7 @@ formatName = "sediment-manifest"
 
 -- | The version that this module writes and reads.
 formatVersion :: Int
-formatVersion = 2
+formatVersion = 3
 
 -- | Every file that the manifest names, in the order of its lines.
 namedFiles :: Manifest -> [FileName]
@@ -212,7 +222,9 @@ linesOf manifest =
            shown entry.bucketBits,
            shown entry.fingerprint,
            shown entry.payload,
-           shown entry.count
+           shown entry.count,
+           checksumHex entry.checksum,
+           checksumHex entry.directoryChecksum
          ]
            <> ["seeded" | entry.seeded]
        | entry <- manifest.indexes
@@ -223,7 +235,9 @@ linesOf manifest =
            fileNameBytes entry.file,
            fileNameBytes entry.keys,
            shown entry.keySize,
-           shown entry.count
+           shown entry.count,
+           checksumHex entry.checksum,
+           checksumHex entry.keysChecksum
          ]
        | entry <- manifest.runs
        ]
@@ -361,17 +375,17 @@ slotsOf _ = Nothing
 
 -- | The index line.
 indexOf :: [ByteString] -> Maybe IndexEntry
-indexOf (name : tier : file : directory : bits : fingerprint : payload : count : rest) = do
+indexOf (name : tier : file : directory : bits : fingerprint : payload : count : checksum : directoryChecksum : rest) = do
   seeded <- case rest of
     [] -> Just False
     ["seeded"] -> Just True
     _ -> Nothing
-  IndexEntry name <$> tierOf tier <*> file' file <*> file' directory <*> number bits <*> number fingerprint <*> number payload <*> number count <*> pure seeded
+  IndexEntry name <$> tierOf tier <*> file' file <*> file' directory <*> number bits <*> number fingerprint <*> number payload <*> number count <*> checksumFromHex checksum <*> checksumFromHex directoryChecksum <*> pure seeded
 indexOf _ = Nothing
 
 -- | The run line.
 runOf :: [ByteString] -> Maybe RunEntry
-runOf [name, tier, file, keys, size, count] = RunEntry name <$> tierOf tier <*> file' file <*> file' keys <*> number size <*> number count
+runOf [name, tier, file, keys, size, count, checksum, keysChecksum] = RunEntry name <$> tierOf tier <*> file' file <*> file' keys <*> number size <*> number count <*> checksumFromHex checksum <*> checksumFromHex keysChecksum
 runOf _ = Nothing
 
 -- | The tag line.

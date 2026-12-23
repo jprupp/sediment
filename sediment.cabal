@@ -45,6 +45,7 @@ library
       Sediment.Buckets
       Sediment.Build
       Sediment.CacheFirst
+      Sediment.Checksum
       Sediment.Drive
       Sediment.File
       Sediment.Fold
