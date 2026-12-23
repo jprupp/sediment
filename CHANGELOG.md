@@ -66,6 +66,10 @@ and this project adheres to the
   up to the step's), `rollback` (`TooDeep` below
   the floor), `takeOldest` (what a fold writes, combined per key), and reads of
   array records, slots, index candidates and run keys, combined older first.
+- Reads of many keys: `finds` reads a list of keys of a run table at once.
+  `prefixOfKey` and `candidatesAt` read a hash index in two steps, for a caller
+  that hashes a key once; `readInto` reads into memory that the caller has;
+  `firstRecordWhere` searches records of one size.
 - `Sediment`, the handle of a folder (`Sediment.Handle` holds its insides, for
   the fold): `open` takes `writer.lock`, makes a new folder empty or refuses one
   of another version, keep or schema, or one that holds files of tables and no
