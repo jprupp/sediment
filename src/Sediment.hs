@@ -173,6 +173,7 @@ module Sediment
     slot,
     candidates,
     find,
+    finds,
     range,
     tag,
   )

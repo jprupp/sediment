@@ -303,6 +303,7 @@ spec = do
         released (slot view t.sp 0 1)
         released (candidates view t.ids (idKey 0))
         released (find view t.last "\0\0")
+        released (finds view t.last ["\0\0"])
         released (range view t.last "\0\0")
         released next
   describe "stamp and bound (test 3)" $
@@ -498,6 +499,10 @@ idKeys = map idKey [0 .. 3]
 runKeys :: [ByteString]
 runKeys = [BS.pack [a, b] | a <- [0 .. 2], b <- [0 .. 2]]
 
+-- | The keys of a run and keys of other sizes, some twice, as one batch.
+askedTogether :: [ByteString]
+askedTogether = [""] <> runKeys <> ["\0", "\0\0\0"] <> reverse runKeys
+
 tagKeys :: [ByteString]
 tagKeys = ["a", "b", "c"]
 
@@ -568,6 +573,7 @@ modelReads model =
     <> [("ids " <> show key, show (sort (modelCandidates model key))) | key <- idKeys]
     <> concat
       [ [(BC.unpack name <> " find " <> show key, show (Map.lookup key values)) | key <- runKeys]
+          <> [(BC.unpack name <> " finds", show [Map.lookup key values | key <- askedTogether])]
           <> [(BC.unpack name <> " range " <> show from, show (filter ((>= from) . fst) (Map.toList values))) | from <- startKeys]
       | name <- ["last", "acts"],
         let values = modelValues model name
@@ -589,9 +595,10 @@ observe sediment view = do
     pure ((BC.unpack name <> " count", show slotsHeld) : reads')
   found <- forM idKeys $ \key -> (,) ("ids " <> show key) . show . sort . filter (confirms key) <$> candidates view t.ids key
   runReads <- forM [("last", t.last), ("acts", t.acts)] $ \(name, table) -> do
-    finds <- forM runKeys $ \key -> (,) (BC.unpack name <> " find " <> show key) . show <$> find view table key
+    alone <- forM runKeys $ \key -> (,) (BC.unpack name <> " find " <> show key) . show <$> find view table key
+    together <- finds view table askedTogether
     ranges <- forM startKeys $ \from -> (,) (BC.unpack name <> " range " <> show from) . show <$> (range view table from >>= pullAll)
-    pure (finds <> ranges)
+    pure (alone <> [(BC.unpack name <> " finds", show together)] <> ranges)
   pure $
     [("step", show (viewStep view)), ("blk count", show blocks)]
       <> records

@@ -24,6 +24,7 @@ module Sediment.File
     File (..),
     bytesFile,
     positionedFile,
+    readInto,
 
     -- * Opening files of a store
     Expected (..),
@@ -36,7 +37,8 @@ import Control.Exception (IOException, onException, try)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Internal (createAndTrim)
-import Foreign.Ptr (plusPtr)
+import Data.Word (Word8)
+import Foreign.Ptr (Ptr, plusPtr)
 import Sediment.CacheFirst (readAt)
 import System.Posix.Files (fileSize, getFdStatus)
 import System.Posix.IO (OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
@@ -80,14 +82,37 @@ positionedFile name size descriptor = File {size = pure size, range}
   where
     range offset count
       | offset < 0 || wanted <= 0 = pure BS.empty
-      | otherwise = createAndTrim wanted (fill 0)
+      | otherwise = createAndTrim wanted (\buffer -> readInto name size descriptor buffer offset wanted)
       where
         wanted = min count (size - offset)
-        fill got buffer
-          | got >= wanted = pure got
-          | otherwise = do
-              more <- readAt name descriptor (buffer `plusPtr` got) (wanted - got) (offset + got)
-              if more == 0 then pure got else fill (got + more) buffer
+
+-- | The read of 'positionedFile' into memory of the caller, for one that
+-- reads many times and keeps none of the bytes: at most a count of bytes
+-- from an offset, none past the size of the file. It gives the count of
+-- the bytes read.
+readInto ::
+  -- | the name of the file, for the errors
+  FilePath ->
+  -- | its size in bytes
+  Int ->
+  Fd ->
+  -- | room for the count of bytes
+  Ptr Word8 ->
+  -- | the offset
+  Int ->
+  -- | the count of bytes
+  Int ->
+  IO Int
+readInto name size descriptor buffer offset count
+  | offset < 0 = pure 0
+  | otherwise = fill 0
+  where
+    wanted = min count (size - offset)
+    fill got
+      | got >= wanted = pure got
+      | otherwise = do
+          more <- readAt name descriptor (buffer `plusPtr` got) (wanted - got) (offset + got)
+          if more == 0 then pure got else fill (got + more)
 
 -- | How large a file of a store must be, by its manifest.
 data Expected

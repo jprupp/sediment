@@ -145,14 +145,14 @@ example folder = do
 
 | Module | What it holds |
 | --- | --- |
-| `Sediment` | The handle of a folder, and the place to start: open with its recovery, push, rollback, views let go also after an exception, and reads that give the files' answer and the layer's over it. `Sediment.Handle` holds its insides, for the fold. |
+| `Sediment` | The handle of a folder, and the place to start: open with its recovery, push, rollback, views let go also after an exception, and reads that give the files' answer and the layer's over it, of one key (`find`), of many at once (`finds`) or of a range. `Sediment.Handle` holds its insides, for the fold. |
 | `Sediment.RunRecord` | A record of a sorted run: its key, the length of its value and the value; an empty value is a key that is gone. |
 | `Sediment.Array` | Records of a fixed size, the record at number N at N × size. |
 | `Sediment.Slots` | Slots of a fixed size filled once in place. Each starts with a stamp, and a view sees only the slots stamped below its bound. The undo list, written before the fills, lets a start after a crash take back what a fold did not commit. |
 | `Sediment.HashIndex` | A hash index: a key gives the few payloads whose fingerprints (2 bytes in a large index, more in a small one) match in its bucket. The directory of the buckets stays in memory. |
 | `Sediment.Seeded` | SipHash-2-4 under a random seed, in Haskell (`keyed`, and `keyed128` with 128 bits of output): keys that others can choose go through it before an index cuts them (`Seeded` in `HashIndex`). |
 | `Sediment.Run` | A sorted run: records that start with a key of one size, in blocks of 4 kB at most, and the first key of each block in memory, so that a key takes one read. |
-| `Sediment.Key` | A key compared with the keys inside a string of records, eight bytes at a time. |
+| `Sediment.Key` | A key compared with the keys inside a string of records, eight bytes at a time, and the search of sorted records for a key. |
 | `Sediment.Packed` | Records of one size sorted in memory: the tip layer of haskoin-indexer, which is not the recent layer of the handle. |
 | `Sediment.Schema` | The tables of a folder (arrays, slots, indexes, runs with their `combine`) and the `Step` that one block adds to them. |
 | `Sediment.Recent` | The recent layer: the steps above the settled ones as one immutable value, in segments of sorted records merged by size; push, rollback, take-oldest for a fold, and reads that combine the few records of a key. |
