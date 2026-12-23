@@ -11,6 +11,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
 import Data.Either (isLeft)
 import Data.Maybe (fromMaybe)
+import Sediment.Checksum (Checksum (..), checksumHex)
 import Sediment.Hex (hex)
 import Sediment.Manifest (FileName, LinesFailure (..), fileName, fileNameText)
 import Sediment.Manifest.Typed
@@ -26,19 +27,42 @@ spec = do
       decodeManifest designText `shouldBe` Right designManifest
     it "reads the lines of the single labels after the others" $ do
       let body = init (drop 1 (BC.lines designText))
-      decodeManifest (BC.unlines (["sediment-manifest 2"] <> drop 4 body <> take 4 body <> ["end"])) `shouldBe` Right designManifest
+      decodeManifest (BC.unlines (["sediment-manifest 3"] <> drop 4 body <> take 4 body <> ["end"])) `shouldBe` Right designManifest
     it "reads a manifest with no step, no arrays and no tags" $
-      decodeManifest (BC.unlines ["sediment-manifest 2", "generation 0", "seed " <> seedText, "keep 100", "end"])
+      decodeManifest (BC.unlines ["sediment-manifest 3", "generation 0", "seed " <> seedText, "keep 100", "end"])
         `shouldBe` Right (Manifest {generation = 0, seed = theSeed, keep = 100, step = Nothing, arrays = [], slots = [], indexes = [], runs = [], tags = []})
     it "refuses a manifest with no end" $ do
       decodeManifest (BS.take (BS.length designText - 4) designText) `shouldBe` Left (Malformed "the manifest is cut short")
       decodeManifest (BS.dropEnd 1 designText) `shouldBe` Left (Malformed "the manifest is cut short")
     it "refuses another version, with its version" $ do
-      decodeManifest (replaceFirst "sediment-manifest 2" "sediment-manifest 1" designText) `shouldBe` Left (OtherVersion 1)
-      decodeManifest (replaceFirst "sediment-manifest 2" "sediment-manifest 3" designText) `shouldBe` Left (OtherVersion 3)
+      decodeManifest (replaceFirst "sediment-manifest 3" "sediment-manifest 1" designText) `shouldBe` Left (OtherVersion 1)
+      decodeManifest (replaceFirst "sediment-manifest 3" "sediment-manifest 2" designText) `shouldBe` Left (OtherVersion 2)
+    it "refuses a version 2 manifest, whose lines hold no checksums" $
+      decodeManifest (BC.unlines (["sediment-manifest 2"] <> filter (not . BC.isPrefixOf "end") (drop 1 (BC.lines designText)) <> ["end"]))
+        `shouldBe` Left (OtherVersion 2)
+    it "refuses an index or run line with no checksums, or with one" $
+      mapM_
+        (\(old, new) -> decodeManifest (replaceFirst old new designText) `shouldSatisfy` isLeft)
+        [ (" 1111111111111111 1212121212121212", ""),
+          (" 1212121212121212", ""),
+          (" 1515151515151515 1616161616161616", ""),
+          (" 1616161616161616", "")
+        ]
+    it "refuses a checksum that is not 16 digits of lower-case hex" $
+      mapM_
+        (\(old, new) -> decodeManifest (replaceFirst old new designText) `shouldSatisfy` isLeft)
+        [ ("1111111111111111", "111111111111111"),
+          ("1111111111111111", "11111111111111111"),
+          ("1212121212121212", "121212121212121G"),
+          ("1212121212121212", "121212121212121g"),
+          ("1a1a1a1a1a1a1a1a", "1A1A1A1A1A1A1A1A"),
+          ("1616161616161616", "+616161616161616")
+        ]
+    it "reads the checksums of the example into the entries" $
+      fmap (map (.checksum) . (.indexes)) (decodeManifest designText) `shouldBe` Right [Checksum 0x1111111111111111, Checksum 0x1313131313131313]
     it "refuses another format" $
-      decodeManifest (replaceFirst "sediment-manifest 2" "indexer 2" designText) `shouldSatisfy` isLeft
-    it "refuses a label that version 2 does not know" $
+      decodeManifest (replaceFirst "sediment-manifest 3" "indexer 3" designText) `shouldSatisfy` isLeft
+    it "refuses a label that version 3 does not know" $
       decodeManifest (replaceFirst "keep 100" "keep 100\nmystery 1" designText) `shouldBe` Left (Malformed "the manifest has a line that this version does not know: mystery")
     it "refuses a line that may be there once, twice" $ do
       decodeManifest (replaceFirst "keep 100" "keep 100\nkeep 100" designText) `shouldBe` Left (Malformed "the manifest has two lines keep")
@@ -73,7 +97,7 @@ spec = do
       decodeManifest (replaceFirst seedText "6f1c" designText) `shouldSatisfy` isLeft
     it "refuses a tier that is neither base nor recent, and a flag that is not seeded" $ do
       decodeManifest (replaceFirst "txids base" "txids old" designText) `shouldSatisfy` isLeft
-      decodeManifest (replaceFirst "1468167077 seeded" "1468167077 salted" designText) `shouldSatisfy` isLeft
+      decodeManifest (replaceFirst "1212121212121212 seeded" "1212121212121212 salted" designText) `shouldSatisfy` isLeft
     it "refuses a file name that is not one" $
       decodeManifest (replaceFirst "blocks.arr" "../blocks.arr" designText) `shouldSatisfy` isLeft
     it "refuses a stamp wider than 8 bytes or than its record" $ do
@@ -82,7 +106,7 @@ spec = do
     it "refuses bucket bits above 32" $
       decodeManifest (replaceFirst "txids.397.dir 23" "txids.397.dir 33" designText) `shouldSatisfy` isLeft
     it "refuses two tiers of an index that differ in layout" $
-      decodeManifest (replaceFirst "20740512 seeded" "20740512" designText)
+      decodeManifest (replaceFirst "1414141414141414 seeded" "1414141414141414" designText)
         `shouldBe` Left (Malformed "the two tiers of the index txids differ in payload or seeded")
   describe "encodeManifest" $ do
     it "writes the example of the design" $
@@ -109,6 +133,8 @@ spec = do
     modifyMaxSuccess (const 10) $
       prop "reads back what it wrote" $ \(Valid manifest) ->
         (encodeManifest manifest >>= either (Left . show) Right . decodeManifest) `shouldBe` Right manifest
+    it "writes the checksums as hex" $
+      fmap (BC.isInfixOf (checksumHex (Checksum 0x1a1a1a1a1a1a1a1a))) (encodeManifest designManifest) `shouldBe` Right True
     it "reads back the example" $
       (encodeManifest designManifest >>= either (Left . show) Right . decodeManifest) `shouldBe` Right designManifest
   describe "namedFiles" $
@@ -166,13 +192,13 @@ designManifest =
         ],
       slots = [SlotsEntry {name = "spenders", file = named "spenders.slt", recordSize = 8, stampSize = 4, count = 4038492113, bound = 1488907589}],
       indexes =
-        [ IndexEntry {name = "txids", tier = Base, file = named "txids.397.idx", directory = named "txids.397.dir", bucketBits = 23, fingerprint = 2, payload = 4, count = 1468167077, seeded = True},
-          IndexEntry {name = "txids", tier = Recent, file = named "txids.412.idx", directory = named "txids.412.dir", bucketBits = 17, fingerprint = 2, payload = 4, count = 20740512, seeded = True}
+        [ IndexEntry {name = "txids", tier = Base, file = named "txids.397.idx", directory = named "txids.397.dir", bucketBits = 23, fingerprint = 2, payload = 4, count = 1468167077, checksum = Checksum 0x1111111111111111, directoryChecksum = Checksum 0x1212121212121212, seeded = True},
+          IndexEntry {name = "txids", tier = Recent, file = named "txids.412.idx", directory = named "txids.412.dir", bucketBits = 17, fingerprint = 2, payload = 4, count = 20740512, checksum = Checksum 0x1313131313131313, directoryChecksum = Checksum 0x1414141414141414, seeded = True}
         ],
       runs =
-        [ RunEntry {name = "addresses", tier = Base, file = named "addresses.397.run", keys = named "addresses.397.keys", keySize = 16, count = 104000000000},
-          RunEntry {name = "addresses", tier = Recent, file = named "addresses.412.run", keys = named "addresses.412.keys", keySize = 16, count = 80112997},
-          RunEntry {name = "coins", tier = Base, file = named "coins.397.run", keys = named "coins.397.keys", keySize = 20, count = 5000000000}
+        [ RunEntry {name = "addresses", tier = Base, file = named "addresses.397.run", keys = named "addresses.397.keys", keySize = 16, count = 104000000000, checksum = Checksum 0x1515151515151515, keysChecksum = Checksum 0x1616161616161616},
+          RunEntry {name = "addresses", tier = Recent, file = named "addresses.412.run", keys = named "addresses.412.keys", keySize = 16, count = 80112997, checksum = Checksum 0x1717171717171717, keysChecksum = Checksum 0x1818181818181818},
+          RunEntry {name = "coins", tier = Base, file = named "coins.397.run", keys = named "coins.397.keys", keySize = 20, count = 5000000000, checksum = Checksum 0x1919191919191919, keysChecksum = Checksum 0x1a1a1a1a1a1a1a1a}
         ],
       tags = [("store-version", "35"), ("left-for-good", "4123")]
     }
@@ -181,7 +207,7 @@ designManifest =
 designText :: ByteString
 designText =
   BC.unlines
-    [ "sediment-manifest 2",
+    [ "sediment-manifest 3",
       "generation 412",
       "seed " <> seedText,
       "keep 100",
@@ -190,11 +216,11 @@ designText =
       "array txs txs.arr 12 1488907589",
       "array ids ids.arr 32 1488907589",
       "slots spenders spenders.slt 8 stamp 4 4038492113 bound 1488907589",
-      "index txids base txids.397.idx txids.397.dir 23 2 4 1468167077 seeded",
-      "index txids recent txids.412.idx txids.412.dir 17 2 4 20740512 seeded",
-      "run addresses base addresses.397.run addresses.397.keys 16 104000000000",
-      "run addresses recent addresses.412.run addresses.412.keys 16 80112997",
-      "run coins base coins.397.run coins.397.keys 20 5000000000",
+      "index txids base txids.397.idx txids.397.dir 23 2 4 1468167077 1111111111111111 1212121212121212 seeded",
+      "index txids recent txids.412.idx txids.412.dir 17 2 4 20740512 1313131313131313 1414141414141414 seeded",
+      "run addresses base addresses.397.run addresses.397.keys 16 104000000000 1515151515151515 1616161616161616",
+      "run addresses recent addresses.412.run addresses.412.keys 16 80112997 1717171717171717 1818181818181818",
+      "run coins base coins.397.run coins.397.keys 20 5000000000 1919191919191919 1a1a1a1a1a1a1a1a",
       "tag store-version 35",
       "tag left-for-good 4123",
       "end"
@@ -223,7 +249,7 @@ instance Arbitrary Valid where
                   ( \tier -> do
                       bits <- chooseInt (0, 32)
                       let (fp, payload, seeded) = layout
-                      IndexEntry name tier <$> aFile <*> aFile <*> pure bits <*> pure fp <*> pure payload <*> arbitrary <*> pure seeded
+                      IndexEntry name tier <$> aFile <*> aFile <*> pure bits <*> pure fp <*> pure payload <*> arbitrary <*> aChecksum <*> aChecksum <*> pure seeded
                   )
                   tiers
             )
@@ -233,7 +259,7 @@ instance Arbitrary Valid where
           . mapM
             ( \name -> do
                 tiers <- sublistOf [Base, Recent]
-                mapM (\tier -> RunEntry name tier <$> aFile <*> aFile <*> chooseInt (1, 64) <*> arbitrary) tiers
+                mapM (\tier -> RunEntry name tier <$> aFile <*> aFile <*> chooseInt (1, 64) <*> arbitrary <*> aChecksum <*> aChecksum) tiers
             )
     tagKeys <- distinctWords
     tags <- mapM (\key -> (,) key <$> aWord) tagKeys
@@ -246,6 +272,7 @@ instance Arbitrary Valid where
         count <- chooseInt (0, 4)
         mapM (\i -> (\w -> w <> BC.pack (show (i :: Int))) <$> aWord) [1 .. count]
       aWord = BS.pack <$> (chooseInt (1, 12) >>= (`vectorOf` chooseEnum (0x21, 0x7e)))
+      aChecksum = Checksum <$> arbitrary
       aFile = do
         name <- listOf1 (elements (['a' .. 'z'] <> ['0' .. '9'] <> "._-"))
         pure (named ("f" <> name))
