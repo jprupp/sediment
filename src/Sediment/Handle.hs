@@ -657,11 +657,12 @@ element view table from wanted = do
       inFiles
         | from >= array.count = 0
         | otherwise = min n (array.count - from)
-  fromFiles <-
-    if inFiles == 0
-      then pure BS.empty
-      else recordsAt array.file table.recordSize (fromIntegral from) (fromIntegral inFiles)
-  pure (fromFiles <> Recent.elements view.layer table.name from wanted)
+      fromFiles
+        | inFiles == 0 = pure BS.empty
+        | otherwise = recordsAt array.file table.recordSize (fromIntegral from) (fromIntegral inFiles)
+  if inFiles == n
+    then fromFiles
+    else (<> Recent.elements view.layer table.name from wanted) <$> fromFiles
 
 -- | At most so many slots from the slot of a number, fewer at the end:
 -- 'Nothing' for a slot empty for this view. A slot that a step of the
