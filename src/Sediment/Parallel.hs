@@ -41,7 +41,6 @@ module Sediment.Parallel
   ( -- * Items several at once
     pooled,
     inParallel,
-    fromMemoryFirst,
     inThread,
 
     -- * Two parts at once

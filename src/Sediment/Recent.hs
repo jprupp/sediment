@@ -62,7 +62,6 @@ module Sediment.Recent
     held,
     stepIds,
     segmentSizes,
-    layerBytes,
 
     -- * Changes
     PushFailure (..),
@@ -240,16 +239,6 @@ stepIds recent = concatMap (map (\info -> info.id) . NE.toList . (.infos)) (reve
 -- | The steps that each segment covers, oldest first.
 segmentSizes :: Recent -> [Int]
 segmentSizes recent = reverse (map segmentSize recent.segments)
-
--- | The bytes that the records of the layer take, with their tables of
--- ends.
-layerBytes :: Recent -> Int
-layerBytes recent = sum (map segmentBytes recent.segments)
-  where
-    segmentBytes segment =
-      sum (map (\part -> BS.length part.bytes) (Map.elems segment.arrays))
-        + sum (map tableBytes (Map.elems segment.fills <> Map.elems segment.entries <> Map.elems segment.records))
-    tableBytes table = BS.length table.bytes + 8 * VS.length table.ends
 
 segmentSize :: Segment -> Int
 segmentSize segment = NE.length segment.infos

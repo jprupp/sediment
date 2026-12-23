@@ -33,7 +33,6 @@ module Sediment.Array
     Records,
     openRecords,
     closeRecords,
-    recordsSize,
     recordsEnd,
     setRecordsEnd,
     readRecords,
@@ -106,10 +105,6 @@ openRecords path size = do
 -- | Closes the file.
 closeRecords :: Records -> IO ()
 closeRecords records = closeFd records.descriptor
-
--- | The size of a record, in bytes.
-recordsSize :: Records -> Int
-recordsSize records = records.size
 
 -- | The first record past those written: where the next batch goes.
 recordsEnd :: Records -> IO Int

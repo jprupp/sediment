@@ -2,19 +2,87 @@
 
 Sediment holds the pieces of a store for data that is mostly added and
 seldom changed, such as the index of a block chain. It keeps the data in flat
-files on the drive and a little of it in memory. There is no log, no
-compaction and no background thread: a writer adds records at the end of its
-files, folds a small recent layer into a large sorted base now and then, and
-commits by renaming one text file, the manifest.
+files on the drive and a little of it in memory. There is no log and no
+compaction. A writer adds records at the end of its files, folds a small
+recent layer into a large sorted base now and then, and commits by renaming
+one text file, the manifest.
 
 It was moved out of [haskoin-indexer](https://github.com/jprupp/haskoin-indexer),
 which serves the Bitcoin block chain from it. It knows nothing of Bitcoin.
+
+## Words used
+
+| Word | Meaning |
+| --- | --- |
+| folder | The directory that holds a whole store: its files, the manifest and `writer.lock`. One process at a time writes it. |
+| step | What one block adds to the tables, numbered by its height and named by its hash. Steps arrive in order. |
+| layer | The newest steps, in memory only. A push adds a step to it, a rollback takes steps off it. Nothing is written to the drive for either. |
+| settled | In the files. The manifest names the newest settled step; the layer holds the steps above it. |
+| fold | The upkeep that writes the oldest steps of the layer to the files, once the layer holds `keep + foldEvery` steps, so that `keep` stay. A reorganisation deeper than `keep` steps cannot be undone: build the store again. |
+| join | The upkeep that merges the small recent tier of a keyed table into a new base, once it passes `joinAbove` bytes. |
+| manifest | One text file that names the files in use and the settled step. Renaming a new one over the old is the only commit. |
+| view | An unchanging picture: the files of one manifest and one value of the layer. A reader takes one, answers from it alone and lets it go. |
+| stamp, bound | A slot is added empty and filled once, later, in place. A filled slot starts with a stamp that grows with age. A table of slots has a bound that only rises, and a view takes a slot as filled only if its stamp is below the bound of the view. A fold fills slots at or above the old bound, so no view sees a fill that did not commit. |
+
+## After a crash
+
+- **Safe:** everything up to the settled step. The manifest is written and
+  synced after the files it names and renamed last, so it is whole whenever it
+  exists. At the next `open` the folder is taken back to it: the fills of a
+  fold that did not commit are set back to empty, the records it appended are
+  cut off, and files that no manifest names are deleted.
+- **Not kept:** the layer. A crash or a close loses the steps above the settled
+  one. The caller reads `settled` after `open` and pushes them again from its
+  own source, such as the block files of a node.
+- **Not covered:** a folder changed by hand, one on a network file system, and a
+  drive that loses writes it said it had synced. `open` refuses a folder that
+  holds table files and no manifest, and changes nothing in it.
+
+## An example
+
+One sorted run, `balances`, with a key of 8 bytes; of two values for a key, the
+newer wins. The code below is compiled and run by `test/Sediment/ExampleSpec.hs`.
+
+```haskell
+import Sediment qualified as S
+
+schema :: S.Schema
+schema =
+  S.Schema
+    { S.arrays = [], S.slots = [], S.indexes = [],
+      S.runs = [S.RunSpec {S.name = "balances", S.keySize = 8, S.combine = \_key _older newer -> newer}]
+    }
+
+options :: S.Options
+options = S.Options {S.keep = 100, S.foldEvery = 144, S.joinAbove = 2 * 1024 * 1024 * 1024}
+
+-- A step for block n that sets the value of one key.
+step :: Word -> ByteString -> S.Step
+step n value =
+  S.Step
+    { S.id = S.StepId {S.height = fromIntegral n, S.hash = "hash" <> value},
+      S.appended = [], S.grown = [], S.fills = [], S.bounds = [],
+      S.entries = [], S.records = [("balances", [("account1", value)])],
+      S.tags = []
+    }
+
+example :: FilePath -> IO (Maybe ByteString)
+example folder = do
+  Right store <- S.open folder schema options
+  Just balances <- pure (S.runTable store "balances")
+  _ <- S.withPushed store (step 0 "ten") (const (pure ()))
+  _ <- S.withPushed store (step 1 "twelve") (const (pure ()))
+  _ <- S.maintain store -- folds or joins when due; here nothing is
+  answer <- S.withView store (\view -> S.find view balances "account1")
+  S.close store
+  pure answer -- Just "twelve"
+```
 
 ## The pieces
 
 | Module | What it holds |
 | --- | --- |
-| `Sediment` | The handle of a folder: open with its recovery, push, rollback, views let go also after an exception, and reads that give the files' answer and the layer's over it. `Sediment.Handle` holds its insides, for the fold. |
+| `Sediment` | The handle of a folder, and the place to start: open with its recovery, push, rollback, views let go also after an exception, and reads that give the files' answer and the layer's over it. `Sediment.Handle` holds its insides, for the fold. |
 | `Sediment.RunRecord` | A record of a sorted run: its key, the length of its value and the value; an empty value is a key that is gone. |
 | `Sediment.Array` | Records of a fixed size, the record at number N at N × size. |
 | `Sediment.Slots` | Slots of a fixed size filled once in place. Each starts with a stamp, and a view sees only the slots stamped below its bound. The undo list written before the fills lets a start after a crash take back what a fold did not commit. |
@@ -24,14 +92,17 @@ which serves the Bitcoin block chain from it. It knows nothing of Bitcoin.
 | `Sediment.Packed` | Records of one size sorted in memory, for the tip layer of haskoin-indexer. |
 | `Sediment.Schema` | The tables of a folder (arrays, slots, indexes, runs with their `combine`) and the `Step` that one block adds to them. |
 | `Sediment.Recent` | The recent layer: the steps above the settled ones as one immutable value, in segments of sorted records merged by size; push, rollback, take-oldest for a fold, and reads that combine the few records of a key. |
-| `Sediment.Fold` | The fold of the recent layer into the base, and the removal of files that no manifest names. |
+| `Sediment.Settle` | `maintain`: the fold of the oldest steps into the files, and the join of a recent tier into its base. |
+| `Sediment.Fold` | What a fold shares with any store: the recent run written again, and the removal of files that no manifest names. |
 | `Sediment.Join` | Reads of the spans of keys across the base and the recent layer. |
 | `Sediment.Manifest` | The manifest: lines of words, a version, and the checks of its lines. Its rename is the commit. |
 | `Sediment.Manifest.Typed` | The manifest of a folder as a value, version 2: generation, seed, step, and every array, slots table, index and run with its files and counts. |
 | `Sediment.File`, `Sediment.CacheFirst` | Files read at a place with `pread`, from the page cache first and from the drive only when needed. Never `mmap`. |
 | `Sediment.Parallel` | Many reads at once, with the reads already in memory done in the thread of the caller. |
 | `Sediment.Drive` | Durable writes, renames and syncs. |
+| `Sediment.Build` | The first build of a folder from nothing, in bulk, with its threads; `commit` writes the manifest. |
 | `Sediment.Buckets`, `Sediment.Tasks` | The bucket files and the worker threads of a build. |
+| `Sediment.Lock`, `Sediment.Names` | `writer.lock` of the one writer, and the names of the files of a folder. |
 | `Sediment.Sort` | A sort of fixed-size records by a key at an offset, in C. |
 | `Sediment.Vlq` | Numbers of varying length. |
 

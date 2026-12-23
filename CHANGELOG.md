@@ -15,7 +15,8 @@ and this project adheres to the
   undo list (`Sediment.Slots`), sorted runs in blocks of 4 kB with a table of
   first keys (`Sediment.Run`), records sorted in memory (`Sediment.Packed`),
   the fold of a recent layer into its base and the join of the two
-  (`Sediment.Fold`, `Sediment.Join`), a text manifest (`Sediment.Manifest`),
+  (`Sediment.Settle`, `Sediment.Fold`, `Sediment.Join`), the first build of a
+  folder in bulk (`Sediment.Build`), a text manifest (`Sediment.Manifest`),
   reads at a place from the page cache first (`Sediment.File`,
   `Sediment.CacheFirst`), several reads at once (`Sediment.Parallel`), durable
   writes (`Sediment.Drive`), the files and tasks of a build (`Sediment.Buckets`,
@@ -27,8 +28,8 @@ and this project adheres to the
   `fillSteps` and `fillForFold` write the undo list of a fold (`UndoList`, its
   generation and the slots of each table), the fills and the sync, in that
   order, and refuse a stamp below the bound before the fold or not below the
-  one it commits; `takeBack` sets back what a fold that did not commit filled, torn
-  fills included, and cuts the file to the count of its manifest.
+  one it commits; `takeBack` sets back what a fold that did not commit filled,
+  torn fills included, and cuts the file to the count of its manifest.
 - `Sediment.HashIndex`: a hash index from a key to the few payloads whose
   fingerprints match, with a directory of buckets in memory. An index that
   grows gains buckets: `layoutFor` gives a small index a wider fingerprint
@@ -65,6 +66,12 @@ and this project adheres to the
   reads over the
   files and the layer through tables checked once by name. `Sediment.RunRecord`
   writes and reads the records of a sorted run.
+- `Sediment.Build`: the first build of a folder from nothing. `create` takes
+  `writer.lock` of a folder with no table; the caller writes the arrays and
+  slots at `pathOf`, and `addRun` and `addIndex` take records from any number of
+  threads and sort them in memory or through bucket files; `commit` writes the
+  manifest, and the folder then opens with the handle. `seedOf` gives the seed
+  of the seeded indexes; `abandon` gives up the build and lets go of the lock.
 - `Sediment.Settle`: `maintain` folds the oldest steps of the layer to the
   files once it holds `keep + foldEvery`, down to `keep` (undo list, arrays and
   new slots, fills, new recent tiers, each synced, then the manifest's rename),

@@ -87,7 +87,6 @@ module Sediment.Settle
     -- * For tests
     Drive (..),
     Effect (..),
-    realDrive,
     maintainWith,
   )
 where

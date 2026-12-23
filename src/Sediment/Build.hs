@@ -69,7 +69,6 @@ module Sediment.Build
     addRun,
     addIndex,
     addIndexWith,
-    indexPartBytes,
 
     -- * The commit
     Finish (..),
