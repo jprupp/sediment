@@ -191,7 +191,7 @@ import Sediment.Run (FirstKeys, Span (..), blockOf, keysEnd, loadKeys)
 import Sediment.RunRecord (runRecordAt, runRecordSize)
 import Sediment.Schema
 import Sediment.Seeded (newSeed)
-import Sediment.Slots (SlotShape, UndoList (..), emptyStamp, readSlots, readUndo, slotShape, stampOf, takeBack)
+import Sediment.Slots (SlotShape, UndoList (..), readSlots, readUndo, slotShape, takeBack)
 import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.FilePath ((</>))
 import System.IO.Error (ioeGetErrorString)
@@ -465,7 +465,7 @@ withWriter sediment change = mask_ . modifyMVar sediment.writer $ \writer ->
 push :: Sediment -> Step -> IO (Either Recent.PushFailure View)
 push sediment step = withWriter sediment $ \writer -> do
   now <- publishedNow sediment
-  case checkTags step >> Recent.push step now.layer >>= \layer -> layer <$ checkSlots sediment.schema now.layer step of
+  case checkTags step >> Recent.push step now.layer of
     Left failure -> pure (writer, Left failure)
     Right layer -> (writer,) . Right <$> publishLayer sediment layer
 
@@ -493,29 +493,6 @@ checkTags step = do
       "the tag " <> show key <> " has a key or a value that is not one word of the bytes 0x21 to 0x7e"
   where
     word bytes = not (BS.null bytes) && BS.all (\b -> b >= 0x21 && b <= 0x7e) bytes
-
--- | Refuses a step whose fills or bounds a fold could not take back after
--- a crash: a slots table grown or filled with no bound, a bound below the
--- one before, a fill whose stamp is not from the bound before up to the
--- step's. The layer has taken the step, so its names and sizes are
--- checked.
-checkSlots :: Schema -> Recent -> Step -> Either Recent.PushFailure ()
-checkSlots schema before step = either (Left . Recent.Malformed) Right . forM_ schema.slots $ \spec -> do
-  shape <- slotShape spec.recordSize spec.stampSize
-  let of' :: [(Name, a)] -> [a]
-      of' named = [item | (name, item) <- named, name == spec.name]
-      was = Recent.slotBound before spec.name
-      fills = concat (of' step.fills)
-      what = "the slots " <> show spec.name <> ": "
-  case of' step.bounds of
-    [] -> unless (null fills && all (== 0) (of' step.grown)) (Left (what <> "the step grows or fills them and gives no bound"))
-    [bound] -> do
-      when (bound < was) . Left $ what <> "the bound falls from " <> show was <> " to " <> show bound
-      forM_ fills $ \(number, record) -> do
-        let stamp = stampOf shape record
-        when (stamp < was || stamp >= bound || stamp == emptyStamp shape) . Left $
-          what <> "slot " <> show number <> " is filled with the stamp " <> show stamp <> ", not one from the bound before, " <> show was <> ", up to the step's, " <> show bound
-    _ -> Left (what <> "the step gives more than one bound")
 
 -- | Publishes a new layer on the files published now, read in the same
 -- transaction, and gives a view of it, retained. Call it in 'withWriter',

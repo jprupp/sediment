@@ -11,7 +11,7 @@ module Sediment.RecentSpec (spec) where
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
-import Data.Either (isLeft)
+import Data.Either (isLeft, isRight)
 import Data.List qualified as List
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -53,17 +53,39 @@ spec = do
       Recent.push (plainStep 10) bare `shouldBe'` Left (NotNext 0 (StepId 10 (hashOf 0 10)))
     it "refuses a step that does not fit the schema" $ do
       let base = plainStep 10
-          malformed step = case Recent.push step (layer startFloor) of
-            Left (Malformed _) -> True
-            _ -> False
-      base {appended = [("blk", "ab")]} `shouldSatisfy` malformed
-      base {appended = [("nope", "abc")]} `shouldSatisfy` malformed
-      base {fills = [("sp", [(5, "abc")])]} `shouldSatisfy` malformed
-      base {fills = [("sp", [(0, "ab")])]} `shouldSatisfy` malformed
-      base {entries = [("ids", [("abc", "p")])]} `shouldSatisfy` malformed
-      base {records = [("last", [("a", "v")])]} `shouldSatisfy` malformed
+          unfit step = malformed (() <$ Recent.push step (layer startFloor))
+      base {appended = [("blk", "ab")]} `shouldSatisfy` unfit
+      base {appended = [("nope", "abc")]} `shouldSatisfy` unfit
+      base {fills = [("sp", [(5, "abc")])], bounds = [("sp", 0xffff)]} `shouldSatisfy` unfit
+      base {fills = [("sp", [(0, "ab")])], bounds = [("sp", 0xffff)]} `shouldSatisfy` unfit
+      base {entries = [("ids", [("abc", "p")])]} `shouldSatisfy` unfit
+      base {records = [("last", [("a", "v")])]} `shouldSatisfy` unfit
+    it "takes a stamp from the bound before up to the step's, and no other" $ do
+      -- The bound of the floor is 7
+      let pushed bound stamps = Recent.push (filling 10 bound stamps) (layer startFloor)
+      pushed 9 [7, 8] `shouldSatisfy'` isRight
+      pushed 9 [6] `shouldSatisfy'` malformed
+      pushed 9 [7, 9] `shouldSatisfy'` malformed
+      pushed 9 [10] `shouldSatisfy'` malformed
+      -- The bound before is the newest step's, not the floor's
+      let above = pushAll (layer startFloor) [filling 10 9 [8]]
+      Recent.push (filling 11 12 [9]) above `shouldSatisfy'` isRight
+      Recent.push (filling 11 12 [8]) above `shouldSatisfy'` malformed
+    it "refuses the empty stamp, whatever the bound" $ do
+      let pushed stamp = Recent.push (filling 10 0x10000 [stamp]) (layer startFloor)
+      pushed 0xfffe `shouldSatisfy'` isRight
+      pushed 0xffff `shouldSatisfy'` malformed
+    it "refuses a bound that falls, with no fill" $ do
+      Recent.push (filling 10 7 []) (layer startFloor) `shouldSatisfy'` isRight
+      Recent.push (filling 10 6 []) (layer startFloor) `shouldSatisfy'` malformed
+      Recent.push (filling 11 8 []) (pushAll (layer startFloor) [filling 10 9 []]) `shouldSatisfy'` malformed
+    it "refuses a table filled or grown with no bound, and two bounds" $ do
+      let refused step = Recent.push step (layer startFloor) `shouldSatisfy'` malformed
+      refused (bounded 10 [] [7])
+      refused (plainStep 10) {grown = [("sp", 1)]}
+      refused (bounded 10 [9, 10] [7])
     it "fills a slot that the same step grows" $ do
-      grown <- expectRight (Recent.push (plainStep 10) {grown = [("sp", 2)], fills = [("sp", [(6, "xyz")])]} (layer startFloor))
+      grown <- expectRight (Recent.push (plainStep 10) {grown = [("sp", 2)], fills = [("sp", [(6, "xyz")])], bounds = [("sp", 0x787a)]} (layer startFloor))
       Recent.slot grown "sp" 6 `shouldBe` Filled "xyz"
       Recent.slot grown "sp" 5 `shouldBe` Unfilled
       Recent.slot grown "sp" 4 `shouldBe` InFiles
@@ -117,6 +139,9 @@ spec = do
       isLeft (Recent.empty schema startFloor {counts = Map.fromList [("blk", 4)]}) `shouldBe` True
   where
     keyA = BS.pack [0, 1]
+    malformed = \case
+      Left (Malformed _) -> True
+      _ -> False
 
 -- | 'shouldBe' for values with no 'Show' on the right.
 shouldBe' :: (Eq a, Show a) => Either a Recent -> Either a () -> Expectation
@@ -134,7 +159,7 @@ schema :: Schema
 schema =
   Schema
     { arrays = [ArraySpec {name = "blk", recordSize = 3}, ArraySpec {name = "tx", recordSize = 2}],
-      slots = [SlotSpec {name = "sp", recordSize = 3, stampSize = 1}],
+      slots = [SlotSpec {name = "sp", recordSize = 3, stampSize = 2}],
       indexes = [IndexSpec {name = "ids", keySize = 2, fingerprint = 1, payload = 1, seeded = False}],
       runs =
         [ RunSpec {name = "last", keySize = 2, combine = \_ _ newer -> newer},
@@ -188,6 +213,18 @@ plainStep height =
       records = [],
       tags = []
     }
+
+-- | A step that fills the first slots with these stamps, under a bound.
+filling :: Word32 -> Word64 -> [Word64] -> Step
+filling height bound = bounded height [bound]
+
+-- | 'filling' with any count of bounds.
+bounded :: Word32 -> [Word64] -> [Word64] -> Step
+bounded height given stamps = (plainStep height) {fills = [("sp", zip [0 ..] (map (slotOf 1) stamps))], bounds = map ("sp",) given}
+
+-- | A record of the slots, from its last byte and its stamp.
+slotOf :: Word8 -> Word64 -> ByteString
+slotOf value stamp = BS.pack [fromIntegral (stamp `div` 256), fromIntegral stamp, value]
 
 recordStep :: Word32 -> Step
 recordStep height = (plainStep height) {appended = [("blk", "abc")], records = [("acts", [(BS.pack [1, 1], "A" <> BC.pack (show height))])]}
@@ -396,7 +433,8 @@ data Seed = Seed
     tx :: [[Word8]],
     grow :: Word64,
     fillRaw :: [(Word64, Word8)],
-    bound :: Maybe Word64,
+    -- | how far the bound rises; no fill when it is 0
+    rise :: Word64,
     entryRaw :: [(Int, Word8)],
     lasts :: [(Int, Maybe Word8)],
     acted :: [(Int, Int, Word8)],
@@ -421,12 +459,12 @@ genSeed = do
   tx <- short (vectorOf 2 arbitrary)
   grow <- choose (0, 3)
   fillRaw <- short ((,) <$> arbitrary <*> arbitrary)
-  bound <- oneof [pure Nothing, Just <$> choose (0, 1000)]
+  rise <- frequency [(1, pure 0), (3, choose (1, 100))]
   entryRaw <- short ((,) <$> arbitrary <*> arbitrary)
   lasts <- short ((,) <$> arbitrary <*> frequency [(1, pure Nothing), (3, Just <$> arbitrary)])
   acted <- short ((,,) <$> arbitrary <*> choose (0, 2) <*> arbitrary)
   tagRaw <- short ((,) <$> arbitrary <*> arbitrary)
-  pure Seed {branch, blk, tx, grow, fillRaw, bound, entryRaw, lasts, acted, tagRaw}
+  pure Seed {branch, blk, tx, grow, fillRaw, rise, entryRaw, lasts, acted, tagRaw}
   where
     short gen = choose (0, 3) >>= \n -> vectorOf n gen
 
@@ -450,13 +488,15 @@ stepOf model height seed =
       grown = [("sp", seed.grow)],
       fills =
         [ ( "sp",
-            [ (raw `mod` slots, BS.pack [value, value, 1])
+            [ (raw `mod` slots, slotOf value (was + fromIntegral value `mod` seed.rise))
             | slots > 0,
+              seed.rise > 0,
               (raw, value) <- seed.fillRaw
             ]
           )
         ],
-      bounds = [("sp", b) | Just b <- [seed.bound]],
+      -- A step that neither grows nor fills may leave the bound out
+      bounds = [("sp", was + seed.rise) | seed.rise > 0 || seed.grow > 0],
       entries = [("ids", [(keyOf i, BS.singleton p) | (i, p) <- seed.entryRaw])],
       records =
         [ ("last", [(keyOf i, maybe "" BS.singleton value) | (i, value) <- seed.lasts]),
@@ -466,6 +506,7 @@ stepOf model height seed =
     }
   where
     slots = modelSlotCount model "sp" + seed.grow
+    was = modelBound model "sp"
     keyOf i = runKeys !! (i `mod` length runKeys)
     action :: Int -> Word8 -> ByteString
     action 0 _ = ""

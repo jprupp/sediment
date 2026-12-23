@@ -86,7 +86,7 @@ module Sediment.Recent
   )
 where
 
-import Control.Monad (unless, when)
+import Control.Monad (forM, forM_, unless, when)
 import Data.Bits (shiftL, (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -101,6 +101,7 @@ import Data.Maybe (mapMaybe, maybeToList)
 import Data.Vector.Storable qualified as VS
 import Data.Word (Word32, Word64)
 import Sediment.Schema
+import Sediment.Slots (SlotShape (recordSize), emptyStamp, slotShape, stampOf)
 
 -- | The step and the counts of the files beneath the layer.
 data Floor = Floor
@@ -126,7 +127,7 @@ data Recent = Recent
 -- | The sizes of the schema, by name.
 data Shape = Shape
   { arrays :: !(Map Name Int),
-    slots :: !(Map Name Int),
+    slots :: !(Map Name SlotShape),
     -- | key size, payload size
     indexes :: !(Map Name (Int, Int)),
     runs :: !(Map Name RunSpec)
@@ -187,7 +188,8 @@ data Rec = Rec
 -- | A layer with no step on a floor. The floor has a count for each
 -- array and a count and a bound for each slots table of the schema, and
 -- no other. A schema with a name twice in a kind, or a size below 1
--- (below 0 for a payload), is refused too.
+-- (below 0 for a payload), or a stamp that does not fit its slot, is
+-- refused too.
 empty :: Schema -> Floor -> Either String Recent
 empty schema below = do
   shape <- shapeOf schema
@@ -204,7 +206,9 @@ empty schema below = do
 shapeOf :: Schema -> Either String Shape
 shapeOf schema = do
   arrays <- named "array" [(a.name, a.recordSize) | a <- schema.arrays] (\size -> size >= 1)
-  slots <- named "slots table" [(s.name, s.recordSize) | s <- schema.slots] (\size -> size >= 1)
+  slotShapes <- forM schema.slots $ \s ->
+    either (Left . (("the slots " <> show s.name <> ": ") <>)) (Right . (,) s.name) (slotShape s.recordSize s.stampSize)
+  slots <- named "slots table" slotShapes (const True)
   indexes <- named "index" [(i.name, (i.keySize, i.payload)) | i <- schema.indexes] (\(keySize, payload) -> keySize >= 1 && payload >= 0)
   runs <- named "run" [(r.name, r) | r <- schema.runs] (\r -> r.keySize >= 1)
   pure Shape {arrays, slots, indexes, runs}
@@ -265,14 +269,19 @@ data PushFailure
   = -- | the height that the next step must have, and the step given
     NotNext !Word32 !StepId
   | -- | a step that does not fit the schema: an unknown name, a record of
-    -- the wrong size, or a fill of a slot that does not exist
+    -- the wrong size, a fill of a slot that does not exist or with a
+    -- stamp that its bounds do not allow, or a bound that falls
     Malformed !String
   deriving (Eq, Show)
 
 -- | The layer with one more step on top. Its height is one above 'top',
 -- or 0 when there is no step at all. Its records fit the schema: whole
 -- array records, fills of slots that exist once it has grown its own,
--- and keys and payloads of their sizes.
+-- and keys and payloads of their sizes. A bound never falls. A slots
+-- table that the step grows or fills has one bound in the step, and each
+-- fill has a stamp from the bound before the step up to, and not at, the
+-- step's, and is not the empty stamp: a fold relies on it to take back a
+-- fill that did not commit ("Sediment.Slots").
 push :: Step -> Recent -> Either PushFailure Recent
 push step recent = do
   let expected = case top recent of
@@ -321,13 +330,31 @@ stepSegment recent step = do
       unless (BS.length bytes `mod` size == 0) $
         Left ("the records of the array " <> show name <> " are " <> show (BS.length bytes) <> " bytes, not whole records of " <> show size)
       pure ArrayPart {start = arrayCount recent name, bytes}
-    fillsOf grown name size = do
-      let end = slotCount recent name + known "slots table" grown name
+    fillsOf grown name shape = do
+      let size = shape.recordSize
+          end = slotCount recent name + known "slots table" grown name
           given = concat [more | (other, more) <- step.fills, other == name]
       case [n | (n, bytes) <- given, n >= end || BS.length bytes /= size] of
         [] -> pure ()
         n : _ -> Left ("the fill of slot " <> show n <> " of " <> show name <> " is out of its " <> show end <> " slots or not of " <> show size <> " bytes")
+      boundsFit name shape (known "slots table" grown name) given
       pure (sortedTable 8 [Rec {key = word64Bytes n, height, value = bytes} | (n, bytes) <- given])
+    -- The bound of the step, and the stamps of its fills between the
+    -- bound before and it. Found here, where the cause is still known: a
+    -- fold would refuse them many steps later.
+    boundsFit name shape added given = either (Left . (("the slots " <> show name <> ": ") <>)) Right $ do
+      let was = slotBound recent name
+          none = emptyStamp shape
+      case [bound | (other, bound) <- step.bounds, other == name] of
+        [] -> unless (null given && added == 0) (Left "the step grows or fills them and gives no bound")
+        [bound] -> do
+          when (bound < was) . Left $ "the bound falls from " <> show was <> " to " <> show bound
+          forM_ given $ \(n, bytes) -> do
+            let stamp = stampOf shape bytes
+            when (stamp == none) . Left $ "slot " <> show n <> " is filled with the empty stamp, " <> show stamp
+            when (stamp < was || stamp >= bound) . Left $
+              "slot " <> show n <> " is filled with the stamp " <> show stamp <> ", not one from the bound before, " <> show was <> ", up to the step's, " <> show bound
+        _ -> Left "the step gives more than one bound"
     entriesOf name (keySize, payload) = do
       let given = concat [more | (other, more) <- step.entries, other == name]
       unless (all (\(key, value) -> BS.length key == keySize && BS.length value == payload) given) $

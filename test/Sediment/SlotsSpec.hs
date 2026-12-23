@@ -128,6 +128,7 @@ stampsSpec = describe "stamps and bounds" $ do
     emptyStamp spenders `shouldBe` 0xffffffff
     emptyStamp (either error id (slotShape 8 8)) `shouldBe` maxBound
     stampOf spenders (emptyRecord spenders) `shouldBe` emptyStamp spenders
+    encodeStamp spenders 0xfffffffe `shouldBe` Right (hex "fffffffe")
     encodeStamp spenders 0xffffffff `shouldSatisfy` isLeft
     encodeStamp spenders 0x100000000 `shouldSatisfy` isLeft
   it "refuses a stamp of no bytes, of more than 8, or larger than its record" $ do

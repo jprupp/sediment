@@ -13,6 +13,7 @@ import Data.Bits (shiftR, xor)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
+import Data.Either (isRight)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (sort)
 import Data.Word (Word64, Word8)
@@ -148,6 +149,13 @@ spec = do
       inputs <- txidInputs temporary
       builder <- buildAll folder inputs
       commit builder (finishWith [("blocks", 6), ("spenders", 6)] finish.bounds) `shouldReturnLeft` isBadTable "blocks"
+    it "takes a bound at the empty stamp, and refuses one above it" $ do
+      forM_ [(0xffffffff, True), (0x100000000, False)] $ \(bound, fits) -> withFolder $ \temporary -> do
+        inputs <- txidInputs temporary
+        builder <- buildAll (temporary </> "store") inputs
+        result <- commit builder (finishWith finish.counts [("spenders", bound)])
+        either (isBadTable "spenders") (const False) result `shouldBe` not fits
+        isRight result `shouldBe` fits
     it "refuses a missing bound, a count for no table, and a count twice" $ do
       forM_
         [ (finishWith finish.counts [], (== NotBuilt "spenders")),

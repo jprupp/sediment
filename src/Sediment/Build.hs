@@ -105,7 +105,7 @@ import Sediment.Run (closeRunWriter, keysEnd, openRunWriter, storedKeys, writeRe
 import Sediment.RunRecord (runRecord)
 import Sediment.Schema
 import Sediment.Seeded (Seed, newSeed)
-import Sediment.Slots (slotShape)
+import Sediment.Slots (emptyStamp, slotShape)
 import System.Directory (createDirectoryIfMissing, doesFileExist, listDirectory)
 import System.FilePath ((</>))
 import System.IO (BufferMode (BlockBuffering), Handle, IOMode (ReadMode, WriteMode), hClose, hSetBuffering, openBinaryFile, withBinaryFile)
@@ -171,7 +171,8 @@ data Finish = Finish
     -- | the count of records of each array and each table of slots
     counts :: [(Name, Word64)],
     -- | the bound of each table of slots: the stamp that the fills of
-    -- the next step start at, above every stamp that the build wrote
+    -- the next step start at, above every stamp that the build wrote,
+    -- and at most the empty stamp of the table
     bounds :: [(Name, Word64)],
     -- | what the user keeps with the folder
     tags :: [(ByteString, ByteString)]
@@ -469,7 +470,8 @@ driveSyncs = Syncs {syncFiles = syncTogether, writeManifest = writeDurably}
 
 -- | Ends the build: checks that every table of the schema was built,
 -- that every count and bound was given once and only for a table that
--- takes it, and that each file has the size of its count; deletes the
+-- takes it, that no bound is above the empty stamp of its slots, and
+-- that each file has the size of its count; deletes the
 -- files of tables that the manifest will not name; has the system write
 -- every file that it names and the names of the folder to the drive;
 -- then writes the manifest, of generation 0, whose rename commits the
@@ -528,6 +530,9 @@ commitWith syncs builder finish = do
       slots <- forM schema.slots $ \spec -> do
         count <- lookupIn spec.name finish.counts
         bound <- lookupIn spec.name finish.bounds
+        shape <- named (slotShape spec.recordSize spec.stampSize)
+        when (bound > emptyStamp shape) . Left . BadTable spec.name $
+          "the bound " <> show bound <> " is above the empty stamp, " <> show (emptyStamp shape) <> ": a stamp below it does not fit in " <> show spec.stampSize <> " bytes"
         file <- named (slotsFile spec.name)
         pure SlotsEntry {name = spec.name, file, recordSize = spec.recordSize, stampSize = spec.stampSize, count, bound}
       indexes <- forM schema.indexes $ \spec -> case Map.lookup spec.name state.indexesBegun of

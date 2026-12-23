@@ -49,7 +49,10 @@ and this project adheres to the
 - `Sediment.Recent`: the recent layer as an immutable value on the floor of the
   files. Segments of consecutive steps, each table one byte string of records
   sorted by key and step; the two newest merge when the newer covers at least
-  as many steps. `push` (the next height only), `rollback` (`TooDeep` below
+  as many steps. `push` (the next height only; it refuses a
+  step that grows or fills a slots table and gives it no bound, a bound that
+  falls, and a fill whose stamp is the empty one or is not from the bound before
+  up to the step's), `rollback` (`TooDeep` below
   the floor), `takeOldest` (what a fold writes, combined per key), and reads of
   array records, slots, index candidates and run keys, combined older first.
 - `Sediment`, the handle of a folder (`Sediment.Handle` holds its insides, for
@@ -60,17 +63,15 @@ and this project adheres to the
   `rollback` publish a new view in one swap; `current` and `release` count the
   views of a manifest's files, which close with the last one, and `withView`,
   `withPushed` and `withRolledBack` let a view go also after an exception; a
-  read of a view that was released throws; `push` refuses a
-  step that grows or fills a slots table and gives it no bound, a bound that
-  falls, and a fill whose stamp is not from the bound before up to the step's;
-  reads over the
+  read of a view that was released throws; reads over the
   files and the layer through tables checked once by name. `Sediment.RunRecord`
   writes and reads the records of a sorted run.
 - `Sediment.Build`: the first build of a folder from nothing. `create` takes
   `writer.lock` of a folder with no table; the caller writes the arrays and
   slots at `pathOf`, and `addRun` and `addIndex` take records from any number of
   threads and sort them in memory or through bucket files; `commit` writes the
-  manifest, and the folder then opens with the handle. `seedOf` gives the seed
+  manifest, and the folder then opens with the handle; it refuses a bound above
+  the empty stamp of its table. `seedOf` gives the seed
   of the seeded indexes; `abandon` gives up the build and lets go of the lock.
 - `Sediment.Settle`: `maintain` folds the oldest steps of the layer to the
   files once it holds `keep + foldEvery`, down to `keep` (undo list, arrays and

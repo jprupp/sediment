@@ -157,8 +157,9 @@ slotShape size stamp
   | size < stamp = Left ("a record of " <> show size <> " bytes, smaller than its stamp of " <> show stamp)
   | otherwise = Right (SlotShape size stamp)
 
--- | The stamp of an empty slot: all its bytes @ff@, the largest stamp.
--- No fill has it.
+-- | The stamp of an empty slot: all its bytes @ff@, the largest number
+-- that they hold. No fill has it, so the largest stamp of a fill is one
+-- less: 2^32 - 2 for a stamp of 4 bytes.
 emptyStamp :: SlotShape -> Word64
 emptyStamp shape
   | shape.stampSize >= 8 = maxBound
