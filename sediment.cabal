@@ -68,6 +68,7 @@ library
       Sediment.Slots
       Sediment.Sort
       Sediment.Tasks
+      Sediment.Verify
       Sediment.Vlq
   other-modules:
       Sediment.Key.Unchecked
@@ -126,6 +127,7 @@ test-suite spec
       Sediment.SlotsSpec
       Sediment.SortSpec
       Sediment.TasksSpec
+      Sediment.VerifySpec
       Sediment.VlqSpec
       Sediment.Written
       Paths_sediment
