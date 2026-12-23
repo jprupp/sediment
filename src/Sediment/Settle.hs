@@ -71,7 +71,8 @@
 -- @combine@, older first. An empty value stays: it hides the key in the
 -- base. The join combines the base value and the recent value of each
 -- key, and drops the keys that are gone: those whose values, combined
--- from an empty value as a read does, give an empty value.
+-- from an empty value as a read does, give an empty value. It reads both
+-- tiers by parts, side by side, and holds one part of each at a time.
 --
 -- An index tier is rebuilt from the records of the tiers before and the
 -- new entries, each time with the bucket bits that its count of records
@@ -89,12 +90,13 @@ module Sediment.Settle
     Effect (..),
     realDrive,
     maintainWith,
+    joinTiers,
   )
 where
 
 import Control.Concurrent.MVar (withMVar)
 import Control.Exception (Exception, IOException, SomeException, finally, fromException, mask, mask_, throwIO, try, uninterruptibleMask_)
-import Control.Monad (forM, forM_, unless, when)
+import Control.Monad (foldM, forM, forM_, unless, when)
 import Data.Bits (shiftL, shiftR)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -112,17 +114,18 @@ import Sediment.File (File (..))
 import Sediment.Fold (removeUnnamed, writeRecent)
 import Sediment.Handle hiding (count)
 import Sediment.HashIndex (Directory (..), HashIndex (..), HashLayout (..), KeyCut (..), bucketOfRecord, bucketRecords, buildPart, directoryBytes, directoryOf, indexSize, knownBits, layoutFor, recordOf)
+import Sediment.Join (Defect (..), Sorted (..), placesOf, readSpan, spans)
 import Sediment.Manifest (FileName, fileNameText)
 import Sediment.Manifest.Typed (ArrayEntry (..), IndexEntry (..), Manifest (..), RunEntry (..), SlotsEntry (..), Tier (..), decodeManifest, encodeManifest, namedFiles)
 import Sediment.Names (indexFiles, runFiles)
 import Sediment.Recent (Floor (..), Taken (..), held, takeOldest)
-import Sediment.Run (FirstKeys, addRecord, collect, firstKeys, keysEnd, noRecords, sortedStream, storedKeys)
+import Sediment.Run (Filling, FirstKeys, Span (..), addRecord, collect, concatKeys, cutKeyed, cutsOf, firstKeys, keysEnd, noRecords, sortedStream, storedKeys)
 import Sediment.RunRecord (runRecord, runRecordAt, runRecordSize)
 import Sediment.Schema
 import Sediment.Slots (FillStep (..), TableFills (..), encodeUndo, fillSteps, growSlots, runFillStep, slotShape)
 import System.Directory (doesFileExist, renameFile)
 import System.FilePath ((</>))
-import System.IO (IOMode (WriteMode), withBinaryFile)
+import System.IO (Handle, IOMode (WriteMode), withBinaryFile)
 
 -- * The drive
 
@@ -376,7 +379,7 @@ foldFiles drive sediment view taken = do
           spec <- runSpecOf sediment name
           let tiers' = tiersOf name old.runs view.opened.runs
               before = [(entry, file) | (entry, file) <- tiers', entry.tier == Recent]
-          (files, table) <- writeRun drive folder generation name spec (listToMaybe before) records False
+          (files, table) <- writeRun drive folder generation name (foldRun drive.partSize spec (listToMaybe before) records)
           pure (keepBase name old.runs <> [runEntry name Recent spec files table], [fileNameText (fst files), fileNameText (snd files)])
     let manifest =
           Manifest
@@ -441,15 +444,10 @@ joinRun drive sediment view name = attempt $ do
       generation = old.generation + 1
       tiers' = tiersOf name old.runs view.opened.runs
   spec <- runSpecOf sediment name
-  base <- case [tier | tier@(entry, _) <- tiers', entry.tier == Base] of
-    tier : _ -> pure tier
-    [] -> orFail (Left ("the run " <> BC.unpack name <> " has no base tier"))
-  records <- fmap concat . forM [file | (entry, file) <- tiers', entry.tier == Recent] $ \run -> do
-    let size = keysEnd run.keys
-    bytes <- if size == 0 then pure BS.empty else run.file.range 0 size
-    when (BS.length bytes /= size) (orFail (Left ("the recent tier of the run " <> BC.unpack name <> " ends before its table says")))
-    orFail (decodeRecords spec.keySize bytes)
-  (files, table) <- writeRun drive sediment.folder generation name spec (Just base) records True
+  let sortedOf tier = listToMaybe [Sorted {keys = run.keys, file = run.file} | (entry, run) <- tiers', entry.tier == tier]
+  base <- maybe (orFail (Left ("the run " <> BC.unpack name <> " has no base tier"))) pure (sortedOf Base)
+  (files, table) <- writeRun drive sediment.folder generation name $ \handle ->
+    joinTiers (BS.hPut handle) spec drive.partSize base (sortedOf Recent)
   let entry = runEntry name Base spec files table
       runs = concat [if other == name then [entry] else entriesOf other old.runs | other <- tableNames [e.name | e <- old.runs]]
   pure (retabled old generation old.indexes runs, [fileNameText (fst files), fileNameText (snd files)])
@@ -472,60 +470,99 @@ retabled old generation indexes runs =
 
 -- * Runs
 
--- | Writes a tier of a run: the tier before, if any, with records put in,
--- each key's values combined, older first; the keys whose value is empty
--- dropped when asked (a join), else kept. The tier before is read and
--- written by parts ('Sediment.Fold.writeRecent'); a part with no record
--- put in is copied as it is. Gives the files and the table of the tier.
-writeRun ::
-  Drive ->
-  FilePath ->
-  Word64 ->
-  Name ->
-  RunSpec ->
-  Maybe (RunEntry, RunFile) ->
-  [(ByteString, ByteString)] ->
-  Bool ->
-  IO ((FileName, FileName), FirstKeys)
-writeRun drive folder generation name spec before records dropGone = do
+-- | Writes the files of a tier of a run: its records, by an action that
+-- gives their table, then the table. Gives the files and the table.
+writeRun :: Drive -> FilePath -> Word64 -> Name -> (Handle -> IO FirstKeys) -> IO ((FileName, FileName), FirstKeys)
+writeRun drive folder generation name write = do
   (file, keys) <- orFail (runFiles name generation)
   let path = folder </> fileNameText file
       keysPath = folder </> fileNameText keys
   table <- act drive (Writes [path, keysPath]) $ do
-    reader <- forM before $ \(_, run) -> do
-      at <- newIORef 0
-      let next size = do
-            from <- readIORef at
-            bytes <- if size == 0 then pure BS.empty else run.file.range from size
-            writeIORef at (from + BS.length bytes)
-            pure bytes
-      pure (run.keys, next)
-    result <- withBinaryFile path WriteMode $ \handle ->
-      writeRecent (BS.hPut handle) spec.keySize drive.partSize reader $ \cuts ->
-        map (rewritePart spec dropGone) (cutRecords cuts records)
-    table <- orFail result
+    table <- withBinaryFile path WriteMode write
     BS.writeFile keysPath (storedKeys table)
     pure table
   pure ((file, keys), table)
-  where
-    cutRecords cuts = go cuts
-      where
-        go [] rest = [rest]
-        go (key : more) rest = let (below, after) = span ((< key) . fst) rest in below : go more after
 
--- | A part of a tier of a run with records put in: its bytes and table.
-rewritePart :: RunSpec -> Bool -> [(ByteString, ByteString)] -> ByteString -> Either String (ByteString, FirstKeys)
-rewritePart spec dropGone news old
-  | null news = (old,) <$> tableOf spec.keySize old
-  | otherwise = do
-      olds <- decodeRecords spec.keySize old
-      let results =
-            [ (key, value)
-            | (key, first : values) <- grouped olds news,
-              let value = List.foldl' (spec.combine key) first values,
-              not (dropGone && BS.null (List.foldl' (spec.combine key) BS.empty (first : values)))
-            ]
-      collect (sortedStream spec.keySize [runRecord key value | (key, value) <- results])
+-- | Writes a recent tier of a run: the tier before, if any, with the
+-- records of a fold put in, each key's values combined, older first. The
+-- tier before is read and written by parts of at least so many bytes
+-- ('Sediment.Fold.writeRecent'); a part with no record put in is copied
+-- as it is. The records of the fold are in memory already.
+foldRun :: Int -> RunSpec -> Maybe (RunEntry, RunFile) -> [(ByteString, ByteString)] -> Handle -> IO FirstKeys
+foldRun partBytes spec before records handle = do
+  reader <- forM before $ \(_, run) -> do
+    at <- newIORef 0
+    let next size = do
+          from <- readIORef at
+          bytes <- if size == 0 then pure BS.empty else run.file.range from size
+          writeIORef at (from + BS.length bytes)
+          pure bytes
+    pure (run.keys, next)
+  result <- writeRecent (BS.hPut handle) spec.keySize partBytes reader $ \cuts ->
+    map rewritePart (cutKeyed fst cuts records)
+  orFail result
+  where
+    rewritePart news old
+      | null news = (old,) <$> (firstKeys =<< addRecords spec.keySize old (noRecords spec.keySize))
+      | otherwise = do
+          olds <- decodeRecords spec.keySize old
+          collect (sortedStream spec.keySize (mergeRecords spec False olds news))
+
+-- | Writes the join of the base and the recent tier of a run, and gives
+-- its table. The base is cut into parts of at least so many bytes, and a
+-- block starts at each; a part with no recent record is copied as it is.
+-- Both tiers are also cut at the keys that cut the recent tier into parts
+-- of that size, so that one part of each tier at most is in memory,
+-- however many recent records fall in one part of the base.
+joinTiers ::
+  -- | writes the next bytes of the new base
+  (ByteString -> IO ()) ->
+  RunSpec ->
+  -- | the least bytes of a part
+  Int ->
+  -- | the base
+  Sorted ->
+  -- | the recent tier
+  Maybe Sorted ->
+  IO FirstKeys
+joinTiers write spec partBytes base recent = do
+  let cuts sorted = map snd (cutsOf sorted.keys partBytes)
+      baseCuts = cuts base
+      -- The cuts of the recent tier inside each part of the base
+      inner = cutKeyed id baseCuts (maybe [] cuts recent)
+      bounds = concat (zipWith (<>) ([] : map pure baseCuts) inner)
+      spansOf sorted = spans <$> placesOf spec.keySize (runRecordSize spec.keySize) sorted bounds
+  pieces <- zip <$> spansOf (Just base) <*> spansOf recent
+  tables <- go (map ((+ 1) . length) inner) pieces
+  orFail (concatKeys spec.keySize tables)
+  where
+    -- The tables of the parts of the base, each of so many pieces
+    go [] _ = pure []
+    go (count : counts) pieces = do
+      let (part, rest) = splitAt count pieces
+          changed = any (\(_, new) -> new.size > 0) part
+      filled <- foldM (joinPiece changed) (noRecords spec.keySize) part
+      table <- orFail (firstKeys filled)
+      (table :) <$> go counts rest
+    joinPiece changed filling (old, new) = do
+      olds <- readSpan (Just base) old
+      news <- readSpan recent new
+      bytes <-
+        if changed
+          then orFail (BS.concat <$> (mergeRecords spec True <$> decodeRecords spec.keySize olds <*> decodeRecords spec.keySize news))
+          else pure olds
+      write bytes
+      orFail (addRecords spec.keySize bytes filling)
+
+-- | Old and new records of a run, each in key order, as one: each key's
+-- values combined, older first; the keys that are gone dropped when asked
+-- (a join), else kept.
+mergeRecords :: RunSpec -> Bool -> [(ByteString, ByteString)] -> [(ByteString, ByteString)] -> [ByteString]
+mergeRecords spec dropGone olds news =
+  [ runRecord key (List.foldl' (spec.combine key) first values)
+  | (key, first : values) <- grouped olds news,
+    not (dropGone && BS.null (List.foldl' (spec.combine key) BS.empty (first : values)))
+  ]
   where
     -- The values of each key, of the old records first, in key order
     grouped [] [] = []
@@ -545,13 +582,13 @@ decodeRecords keySize bytes = go 0
           (key, value, size) <- runRecordAt keySize bytes at
           ((key, value) :) <$> go (at + size)
 
--- | The table of the bytes of a part of a tier of a run, walked by the
--- sizes of its records alone.
-tableOf :: Int -> ByteString -> Either String FirstKeys
-tableOf keySize bytes = go 0 (noRecords keySize)
+-- | A table being built with the records of these bytes added, walked by
+-- their sizes alone.
+addRecords :: Int -> ByteString -> Filling -> Either String Filling
+addRecords keySize bytes = go 0
   where
-    go at filling
-      | at >= BS.length bytes = firstKeys filling
+    go !at !filling
+      | at >= BS.length bytes = Right filling
       | otherwise =
           let size = runRecordSize keySize bytes at
            in if size <= keySize || at + size > BS.length bytes
@@ -654,5 +691,6 @@ attempt action =
     Right value -> pure (Right value)
     Left e
       | Just (Failed why) <- fromException e -> pure (Left why)
+      | Just (Defect why) <- fromException e -> pure (Left why)
       | Just (io :: IOException) <- fromException e -> pure (Left (show io))
       | otherwise -> throwIO e

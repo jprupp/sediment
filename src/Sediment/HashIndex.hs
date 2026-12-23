@@ -283,7 +283,9 @@ buildPart layout from to records = do
         counted <- VUM.replicate (to - from) (0 :: Int)
         VU.forM_ prefixes $ \prefix -> VUM.modify counted (+ 1) (bucketOf layout prefix - from)
         VU.unsafeFreeze counted
-  pure (index, counts)
+  -- Counted now: counts that are not hold the prefixes of their part, and
+  -- whoever writes an index part by part keeps the counts of all parts
+  counts `seq` pure (index, counts)
 
 -- | The directory of an index from the count of records of each of its
 -- buckets, in their order. Refused: another count of buckets than the

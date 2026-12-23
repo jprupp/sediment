@@ -258,9 +258,10 @@ addRecord key size filling
     newKey :: Filling -> Filling
     newKey f = f {written = end, keyStart = filling.written, lastKey = BS.copy key}
     -- An entry for a block that starts at this offset, with a record of
-    -- this key
+    -- this key, copied: the builder would hold the bytes that it is cut
+    -- from, a whole part of a file
     startBlock :: Int -> Filling
-    startBlock at = pack filling {blockStart = at, loose = filling.loose <> entry key at, looseCount = filling.looseCount + 1}
+    startBlock at = let !own = BS.copy key in pack filling {blockStart = at, loose = filling.loose <> entry own at, looseCount = filling.looseCount + 1}
 
 -- | Packs the loose entries when there are enough of them.
 pack :: Filling -> Filling

@@ -69,7 +69,8 @@ and this project adheres to the
   files once it holds `keep + foldEvery`, down to `keep` (undo list, arrays and
   new slots, fills, new recent tiers, each synced, then the manifest's rename),
   else joins the recent tier of one table that passes `joinAbove` into its
-  base, dropping the keys that are gone. Pushes and rollbacks go on during it;
+  base, dropping the keys that are gone; it reads both tiers by parts, and holds
+  one part of each. Pushes and rollbacks go on during it;
   a rollback below a running fold is `TooDeep`; `close` waits for it. A handle
   whose manifest is not the one on the drive refuses upkeep until it is opened
   again. A read

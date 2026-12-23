@@ -108,6 +108,7 @@ test-suite spec
       Sediment.HandleSpec
       Sediment.HashIndexSpec
       Sediment.Hex
+      Sediment.JoinTiersSpec
       Sediment.Manifest.TypedSpec
       Sediment.ManifestSpec
       Sediment.OpenedFiles
