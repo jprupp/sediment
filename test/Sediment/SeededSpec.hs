@@ -8,6 +8,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Either (isLeft)
 import Data.Text (Text)
+import Sediment.Allocated (allocatedFor, whenOptimised)
 import Sediment.Hex (hex)
 import Sediment.Seeded
 import Test.Hspec
@@ -198,6 +199,11 @@ spec = do
       keyed128 other "txid" `shouldNotBe` keyed128 paperSeed "txid"
     prop "gives 16 bytes for a key of any length" $ \bytes ->
       BS.length (keyed128 paperSeed (BS.pack bytes)) `shouldBe` 16
+    it "makes one string, as keyed does" $ whenOptimised $ do
+      let keys = [BS.replicate 16 n | n <- [0 .. 255]]
+      short <- allocatedFor keys (pure . keyed paperSeed)
+      long <- allocatedFor keys (pure . keyed128 paperSeed)
+      (short, long) `shouldSatisfy` \(short', long') -> long' < short' + 60
   describe "the seed" $ do
     it "is written as 32 digits of hex in lower case" $
       seedHex paperSeed `shouldBe` "000102030405060708090a0b0c0d0e0f"

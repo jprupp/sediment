@@ -44,11 +44,13 @@ import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromJust)
 import Data.Word (Word32, Word64, Word8)
+import Sediment.Allocated (allocatedFor)
 import Sediment.Folder (withFolder)
 import Sediment.Handle
+import Sediment.HashIndex qualified as HashIndex
 import Sediment.Manifest.Typed (formatName, formatVersion)
 import Sediment.Schema
-import Sediment.Seeded (newSeed, seedFromBytes)
+import Sediment.Seeded (keyed, newSeed, seedFromBytes)
 import Sediment.Slots (UndoList (..), encodeUndo)
 import Sediment.Written
 import System.Directory (doesFileExist, getFileSize, listDirectory, removeFile)
@@ -329,6 +331,38 @@ spec = do
           slot view t.tq 0 3 `shouldReturn` [Just (BS.pack [0x01, 0x2c, 8, 8]), Nothing, Just (BS.pack [0x01, 0x2b, 7, 7])]
           slot early t.sp 1 1 `shouldReturn` [Nothing]
           mapM_ release [early, view]
+  describe "the memory that a read allocates" $ do
+    it "is the same for a record of the files, however many steps the layer has" $ withFolder $ \folder -> do
+      seed <- newSeed
+      _ <- writeFolder folder schema options.keep seed baseContents
+      withOpen folder schema options $ \sediment -> do
+        let elementsNow = withView sediment $ \view ->
+              allocatedFor (replicate 1000 1) (\n -> element view (tablesOf sediment).blk n 1)
+        bare <- elementsNow
+        -- 31 steps are five segments
+        forM_ [10 .. 40] $ \height ->
+          pushed sediment (stepOf Model {files = baseContents, steps = []} height sampleSeed) {fills = []} >>= release
+        layered <- elementsNow
+        abs (layered - bare) `shouldSatisfy` (< 100)
+    it "has one hash of a key for all the tiers of an index" $ do
+      let seed = fromJust (seedFromBytes (BS.pack [0 .. 15]))
+          sought = map idKey [4 .. 255]
+          tier = [(idKey n, BS.pack [fromIntegral n, 1]) | n <- [0 .. 3]]
+          -- The bytes for the candidates of the index with these tiers, and
+          -- for those of its last tier alone
+          allocatedWith tiers = withFolder $ \folder -> do
+            _ <- writeFolder folder schema options.keep seed baseContents {indexEntries = Map.fromList [("ids", tiers)]}
+            withOpen folder schema options $ \sediment -> withView sediment $ \view -> do
+              let readers = view.opened.indexes Map.! "ids"
+              length readers `shouldBe` length tiers
+              every <- allocatedFor sought (fmap length . candidates view (tablesOf sediment).ids)
+              alone <- allocatedFor sought (\key -> HashIndex.candidates (last readers) key >>= either (fail . show) (pure . length))
+              pure (every, alone)
+      (one, _) <- allocatedWith [tier]
+      (two, alone) <- allocatedWith [tier, tier]
+      hash <- allocatedFor sought (pure . keyed seed)
+      -- The second tier costs what it costs alone, less a hash
+      (two - one, alone, hash) `shouldSatisfy` \(second, alone', hash') -> second < alone' - hash' `div` 2
   describe "the handle against a model" $
     modifyMaxSuccess (const 10) $
       prop "gives the reads of the model after any push and rollback, in every view kept" $

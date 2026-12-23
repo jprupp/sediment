@@ -15,6 +15,7 @@ import Data.Either (isLeft)
 import Data.List (nub, sort)
 import Data.Maybe (listToMaybe)
 import Data.Text (Text)
+import Sediment.Allocated (allocatedFor, whenOptimised)
 import Sediment.Folder (withFolder)
 import Sediment.Hex (hex)
 import Sediment.Run
@@ -87,6 +88,14 @@ spec = do
             expected key = listToMaybe (reverse [place | (first, place) <- placed, first <= key])
          in fmap (\table -> map (blockOf table) sought) (tableOfKeys keySize [(key, 4096) | key <- keys])
               === Right (map expected sought)
+    it "allocates its answer and nothing for the search, among 1,000 blocks" $ whenOptimised $ do
+      -- A 'Just' and a 'Span' of two numbers are 5 words of 8 bytes. Each
+      -- record is a block alone, and each key sought is between two.
+      let blocks = tableOfKeys 8 [(BS.take 8 (numbered (2 * k)), 4096) | k <- [1 .. 1000]]
+          sought = [BS.take 8 (numbered (2 * k + 1)) | k <- [1 .. 1000]]
+      table <- either fail pure blocks
+      allocated <- allocatedFor sought (\key -> pure $! blockOf table key)
+      allocated `shouldSatisfy` (< 100)
 
   describe "blockFrom" $ do
     it "gives the number of the block of a key that is in the file" $

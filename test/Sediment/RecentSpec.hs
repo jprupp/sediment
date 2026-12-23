@@ -17,6 +17,7 @@ import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
 import Data.Word (Word32, Word64, Word8)
+import Sediment.Allocated (allocatedFor, whenOptimised)
 import Sediment.Recent (Floor (..), PushFailure (..), Recent, RollbackFailure (..), SlotRead (..), Taken)
 import Sediment.Recent qualified as Recent
 import Sediment.Schema
@@ -43,6 +44,17 @@ spec = do
                   conjoin [take 5 (Recent.range layered "long" key) === take 5 (Map.toAscList (Map.dropWhileAntitone (< key) model)) | key <- sought],
                   Recent.range layered "long" "" === Map.toAscList model
                 ]
+  describe "a key that the layer does not hold" $
+    it "costs no memory to look for, in three segments" $
+      whenOptimised $ do
+        let key tag' n = BS.pack [fromIntegral n, fromIntegral (n `div` 256)] <> BC.pack "between" <> BC.singleton tag'
+            held step = List.sort [key 'a' n | n <- [step * 100 .. step * 100 + 99]]
+            layered = pushAll (longLayer startFloor) [(plainStep (10 + fromIntegral step)) {records = [("long", [(k, "v") | k <- held step])]} | step <- [0 .. 6 :: Int]]
+            absent = [key 'b' n | n <- [0 .. 699 :: Int]]
+        Recent.segmentSizes layered `shouldBe` [4, 2, 1]
+        map (Recent.find layered "long") absent `shouldSatisfy` all isNothing
+        allocated <- allocatedFor absent (\sought -> pure $! Recent.find layered "long" sought)
+        allocated `shouldSatisfy` (< 100)
   describe "tables of long keys, small and with repeats" $
     modifyMaxSuccess (const 40) . prop "read as lists of their records, also after a rollback and a take-oldest" $
       forAll genLongSteps $ \steps ->
