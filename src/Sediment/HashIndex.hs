@@ -396,13 +396,22 @@ candidates index key = case cutKey index.directory.layout key of
         else Right (candidatesIn layout bytes (fingerprintOf layout prefix))
 
 -- | The payloads of the records of a bucket whose fingerprint is the one
--- given. The records are in the order of their fingerprints, so the walk
--- stops past it. The bytes of a fingerprint are its number, the most
+-- given. The records are of one size and in the order of their
+-- fingerprints: a binary search finds the first. The bytes of a fingerprint are its number, the most
 -- significant first.
 candidatesIn :: HashLayout -> ByteString -> Word64 -> [ByteString]
-candidatesIn layout bytes fingerprint = go 0
+candidatesIn layout bytes fingerprint = found (firstNotBelow 0 (BS.length bytes `quot` size))
   where
     size = storedSize layout
+    -- the first record of a range whose fingerprint is not below the one
+    -- given, or the end of the range
+    firstNotBelow :: Int -> Int -> Int
+    firstNotBelow !low !high
+      | low >= high = low
+      | numberAt (middle * size) < fingerprint = firstNotBelow (middle + 1) high
+      | otherwise = firstNotBelow low middle
+      where
+        middle = (low + high) `quot` 2
     -- the fingerprint of the record at a place that is inside the bytes
     numberAt at = part 0 0
       where
@@ -410,9 +419,9 @@ candidatesIn layout bytes fingerprint = go 0
         part b number
           | b >= layout.fingerprintSize = number
           | otherwise = part (b + 1) (number `shiftL` 8 .|. fromIntegral (unsafeIndex bytes (at + b)))
-    go at
-      | at + size > BS.length bytes = []
-      | otherwise = case compare (numberAt at) fingerprint of
-          LT -> go (at + size)
-          EQ -> BS.take layout.payloadSize (BS.drop (at + layout.fingerprintSize) bytes) : go (at + size)
-          GT -> []
+    found record
+      | at + size <= BS.length bytes && numberAt at == fingerprint =
+          BS.take layout.payloadSize (BS.drop (at + layout.fingerprintSize) bytes) : found (record + 1)
+      | otherwise = []
+      where
+        at = record * size
