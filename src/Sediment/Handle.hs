@@ -180,7 +180,7 @@ import Sediment.File (Expected (..), File (..), openPart)
 import Sediment.Fold (removeUnnamed)
 import Sediment.HashIndex (HashIndex (..), HashLayout (..), KeyCut (..), buildIndex, directoryBytes, indexSize, layoutFor, loadDirectory)
 import Sediment.HashIndex qualified as HashIndex
-import Sediment.Key (SoughtKey, compareAt, soughtKey)
+import Sediment.Key (compareAt, soughtKey)
 import Sediment.Lock qualified as Lock
 import Sediment.Manifest (FileName, fileName, fileNameText)
 import Sediment.Manifest qualified as Lines
@@ -188,7 +188,7 @@ import Sediment.Manifest.Typed (ArrayEntry (..), IndexEntry (..), Manifest (..),
 import Sediment.Names (isOurs, lockName, manifestName, tablesOf, undoName)
 import Sediment.Recent (Recent, SlotRead (..))
 import Sediment.Recent qualified as Recent
-import Sediment.Run (FirstKeys, Span (..), blockOf, keysEnd, loadKeys)
+import Sediment.Run (FirstKeys, Span (..), blockOf, bytesBelow, keysEnd, loadKeys)
 import Sediment.RunRecord (runRecordAt, runRecordSize)
 import Sediment.Schema
 import Sediment.Seeded (newSeed)
@@ -497,9 +497,10 @@ checkTags step = do
 
 -- | Publishes a new layer on the files published now, read in the same
 -- transaction, and gives a view of it, retained. Call it in 'withWriter',
--- which made the layer from the one published.
+-- which made the layer from the one published. The layer is evaluated
+-- first: the change does the work, not the first reader.
 publishLayer :: Sediment -> Recent -> IO View
-publishLayer sediment layer = atomically $ do
+publishLayer sediment !layer = atomically $ do
   readTVar sediment.published >>= \case
     Nothing -> throwSTM closedError
     Just now -> do
@@ -724,28 +725,13 @@ valuesIn keySize run key = case blockOf run.keys key of
   Nothing -> pure []
   Just block -> do
     bytes <- run.file.range block.offset block.size
-    either (throwIO . userError . ("Sediment: a run: " <>)) pure (valuesAt bytes (recordNotBelow keySize sought bytes))
+    either (throwIO . userError . ("Sediment: a run: " <>)) pure (bytesBelow keySize (runRecordSize keySize) key bytes >>= valuesAt bytes)
   where
-    sought = soughtKey key
     valuesAt bytes at
       | at >= BS.length bytes = Right []
       | otherwise = do
           (found, value, size) <- runRecordAt keySize bytes at
           if found == key then (value :) <$> valuesAt bytes (at + size) else Right []
-
--- | Where the first record of a block starts whose key is not below a key,
--- or that is not whole, else the end of the block. Most of a lookup in a
--- run is this walk, over half the records of a block: it makes no value
--- of the heap.
-recordNotBelow :: Int -> SoughtKey -> ByteString -> Int
-recordNotBelow keySize sought bytes = go 0
-  where
-    go :: Int -> Int
-    go !at
-      | size > 0 && at + size <= BS.length bytes && compareAt keySize bytes at sought == LT = go (at + size)
-      | otherwise = at
-      where
-        size = runRecordSize keySize bytes at
 
 -- | The keys of a run from a key up, in key order, each with its value
 -- as 'find' gives it; keys that are gone are left out. The answer is a

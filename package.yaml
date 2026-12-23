@@ -39,6 +39,9 @@ dependencies:
   - bytestring >= 0.11.2 && < 0.13
 library:
   source-dirs: src
+  # Reads that check nothing, for the library alone
+  other-modules:
+    - Sediment.Key.Unchecked
   dependencies:
     # Several reads at once, and the workers of a build
     - async >= 2.2 && < 2.3
