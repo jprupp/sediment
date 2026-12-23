@@ -95,6 +95,21 @@ spec = do
       let layout = HashLayout {bucketBits = 4, fingerprintSize = 2, payloadSize = 0, cut = AsIs}
       Right (index, directory) <- pure (buildIndex layout (hex "1000000000000000"))
       candidates HashIndex {directory, file = bytesFile index} (hex "2000000000000000") `shouldReturn` Right []
+    prop "gives, from one prefix of a key, what each index of the same cut gives for the key" $
+      \(Keys keys) seeded -> do
+        let cut = if seeded then Seeded seedA else AsIs
+            payloads = [BS.singleton (fromIntegral n) | n <- [0 .. length keys - 1]]
+            build bucketBits fingerprintSize = do
+              let layout = HashLayout {bucketBits, fingerprintSize, payloadSize = 1, cut}
+              Right (index, directory) <- pure (buildIndex layout . BS.concat =<< sequence (zipWith (recordOf layout) keys payloads))
+              pure HashIndex {directory, file = bytesFile index}
+        small <- build 0 5
+        large <- build 9 2
+        forM_ (take 20 keys) $ \key -> do
+          Right prefix <- pure (prefixOfKey small.directory.layout key)
+          forM_ [small, large] $ \index -> do
+            wanted <- candidates index key
+            candidatesAt index prefix `shouldReturn` wanted
     it "refuses a key of fewer than 8 bytes" $ do
       Right (index, directory) <- pure (buildIndex (HashLayout 0 2 0 AsIs) BS.empty)
       candidates HashIndex {directory, file = bytesFile index} "short" >>= (`shouldSatisfy` isLeft)

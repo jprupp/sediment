@@ -702,9 +702,16 @@ candidates view table key
   | BS.length key /= table.keySize = pure []
   | otherwise = do
       checkHeld view
-      fromFiles <- forM (tableIn "index" view.opened.indexes table.name) $ \index ->
-        HashIndex.candidates index key >>= either (throwIO . userError . (("Sediment: the index " <> BC.unpack table.name <> ": ") <>)) pure
+      fromFiles <- case tableIn "index" view.opened.indexes table.name of
+        [] -> pure []
+        -- The tiers of an index cut a key the same way
+        tiers@(first : _) -> do
+          prefix <- orDamaged (HashIndex.prefixOfKey first.directory.layout key)
+          mapM (\index -> HashIndex.candidatesAt index prefix >>= orDamaged) tiers
       pure (concat fromFiles <> Recent.candidates view.layer table.name key)
+  where
+    orDamaged :: Either String a -> IO a
+    orDamaged = either (throwIO . userError . (("Sediment: the index " <> BC.unpack table.name <> ": ") <>)) pure
 
 -- | The value of a key of a run: the values of the base tier, the recent
 -- tier and the layer combined, older first. 'Nothing' when no tier has

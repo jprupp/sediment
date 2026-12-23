@@ -97,6 +97,8 @@ module Sediment.HashIndex
     indexSize,
     HashIndex (..),
     candidates,
+    prefixOfKey,
+    candidatesAt,
     candidatesIn,
   )
 where
@@ -114,6 +116,7 @@ import Foreign.Marshal.Utils (copyBytes)
 import Foreign.Ptr (Ptr, castPtr, plusPtr)
 import Foreign.Storable (pokeByteOff)
 import Sediment.File (File (..))
+import Sediment.Key.Unchecked (word64At)
 import Sediment.Seeded (Seed, keyed)
 import Sediment.Sort (Layout (Layout), sortRecords)
 import System.IO.Unsafe (unsafePerformIO)
@@ -202,9 +205,10 @@ cutKey layout key = case layout.cut of
     | otherwise -> Right (BS.take 8 key)
   Seeded seed -> Right (keyed seed key)
 
--- | The first 8 bytes of a key, most significant first.
+-- | The first 8 bytes of a key or a record, which has them, most
+-- significant first.
 prefixOf :: ByteString -> Word64
-prefixOf bytes = foldl (\n i -> n `shiftL` 8 .|. fromIntegral (unsafeIndex bytes i)) 0 [0 .. 7]
+prefixOf bytes = word64At bytes 0
 
 -- | The bucket of a record of 'recordOf' in a layout.
 bucketOfRecord :: HashLayout -> ByteString -> Int
@@ -381,19 +385,28 @@ data HashIndex = HashIndex
 -- one read of its bucket. With 'AsIs', a key of fewer than 8 bytes is
 -- refused. A file that ends before the bucket is refused.
 candidates :: HashIndex -> ByteString -> IO (Either String [ByteString])
-candidates index key = case cutKey index.directory.layout key of
-  Left failure -> pure (Left failure)
-  Right cutOff -> do
-    let layout = index.directory.layout
-        prefix = prefixOf cutOff
-        bucket = bucketOf layout prefix
-        start = index.directory.starts VU.! bucket
-        size = index.directory.starts VU.! (bucket + 1) - start
-    bytes <- if size == 0 then pure BS.empty else index.file.range start size
-    pure $
-      if BS.length bytes /= size
-        then Left ("the hash index ends before byte " <> show (start + size))
-        else Right (candidatesIn layout bytes (fingerprintOf layout prefix))
+candidates index key = either (pure . Left) (candidatesAt index) (prefixOfKey index.directory.layout key)
+
+-- | What an index looks a key up by: the first 8 bytes of the key, or of
+-- its hash for a seeded layout, most significant first. It is the same for
+-- all indexes whose layouts have the same cut, so that a key that is
+-- looked up in several of them ('candidatesAt') is hashed once. With
+-- 'AsIs', a key of fewer than 8 bytes is refused.
+prefixOfKey :: HashLayout -> ByteString -> Either String Word64
+prefixOfKey layout key = prefixOf <$> cutKey layout key
+
+-- | 'candidates' of the key that has this 'prefixOfKey'.
+candidatesAt :: HashIndex -> Word64 -> IO (Either String [ByteString])
+candidatesAt index prefix = do
+  let layout = index.directory.layout
+      bucket = bucketOf layout prefix
+      start = index.directory.starts VU.! bucket
+      size = index.directory.starts VU.! (bucket + 1) - start
+  bytes <- if size == 0 then pure BS.empty else index.file.range start size
+  pure $
+    if BS.length bytes /= size
+      then Left ("the hash index ends before byte " <> show (start + size))
+      else Right (candidatesIn layout bytes (fingerprintOf layout prefix))
 
 -- | The payloads of the records of a bucket whose fingerprint is the one
 -- given. The records are of one size and in the order of their
