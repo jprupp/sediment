@@ -29,6 +29,7 @@ import Sediment.Run (FirstKeys, Span (..), blockOf, loadKeys)
 import Sediment.RunRecord (runRecordAt)
 import Sediment.Schema (ArraySpec (..), IndexSpec (..), Name, RunSpec (..), Schema (..), SlotSpec (..), StepId (..))
 import Sediment.Slots (readSlots, slotShape)
+import Sediment.Verify (Verified (..), verify)
 import System.Directory (createDirectory, doesFileExist, listDirectory, removeFile)
 import System.FilePath ((</>))
 import Test.Hspec
@@ -71,6 +72,11 @@ spec = do
       Right () <- commit builder finish
       Right manifest <- decodeManifest <$> BS.readFile (folder </> "manifest")
       manifest.seed `shouldBe` seedOf builder
+    it "writes the checksums of its files in the manifest" $ withFolder $ \temporary -> do
+      let folder = temporary </> "store"
+      inputs <- txidInputs temporary
+      Right () <- buildAll folder inputs >>= \builder -> commit builder finish
+      fmap (.files) <$> verify folder `shouldReturn` Right 6
     it "writes a manifest that names exactly the files of the folder" $ withFolder $ \temporary -> do
       let folder = temporary </> "store"
       inputs <- txidInputs temporary

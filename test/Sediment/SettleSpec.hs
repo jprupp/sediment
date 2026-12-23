@@ -7,7 +7,8 @@
 -- write, sync and rename of a fold and of a join, with a loss of power
 -- or without; the folder opens to the files of one of its manifests, a
 -- replay of the steps gives the reads of the model, and a view taken
--- before reads the same throughout. Test 4: a join gives each key its
+-- before reads the same throughout. A damaged file: the fold or the join
+-- that would read it fails, names it and changes nothing. Test 4: a join gives each key its
 -- base and recent values combined, and drops the keys that are gone.
 module Sediment.SettleSpec (spec) where
 
@@ -31,14 +32,15 @@ import Sediment.File (File (..))
 import Sediment.Folder (withFolder)
 import Sediment.Handle
 import Sediment.HandleSpec hiding (spec)
-import Sediment.Manifest.Typed (IndexEntry (..), Manifest (..), RunEntry (..), Tier (..))
+import Sediment.Manifest.Typed (IndexEntry (..), Manifest (..), RunEntry (..), Tier (..), decodeManifest)
 import Sediment.Run (keysEnd)
 import Sediment.RunRecord (runRecordAt)
 import Sediment.Schema
 import Sediment.Seeded (seedFromBytes)
 import Sediment.Settle
+import Sediment.Verify (Verified (..), verify)
 import Sediment.Written
-import System.Directory (doesFileExist, renameFile)
+import System.Directory (doesFileExist, listDirectory, renameFile)
 import System.FilePath ((</>))
 import Test.Hspec
 import Test.Hspec.QuickCheck (modifyMaxSuccess, prop)
@@ -189,6 +191,48 @@ spec = do
         ids old `shouldBe` [(Base, 0, 0), (Recent, 8 * 131, 3)]
         missing sediment old (take 8 steps) `shouldReturn` []
         release old
+
+  describe "checksums" $ do
+    it "are those of the files of an empty folder, and after a fold, a fold on a fold and the joins" $ withFolder $ \folder -> do
+      let steps = take 9 (fixedSteps 0)
+          tiersAre indexes runs = do
+            Right manifest <- decodeManifest <$> BS.readFile (folder </> "manifest")
+            ([e.tier | e <- manifest.indexes], [e.tier | e <- manifest.runs]) `shouldBe` (indexes, runs)
+            fmap (.files) <$> verify folder `shouldReturn` Right (2 * length (indexes <> runs))
+      withOpen folder schema options $ \sediment -> do
+        tiersAre [Base] [Base, Base]
+        forM_ [take 7 steps, drop 7 steps] $ \more -> do
+          mapM_ (pushed sediment >=> release) more
+          maintain sediment `shouldReturn` Right (Folded 2)
+          tiersAre [Base, Recent] [Base, Recent, Base, Recent]
+      withOpen folder schema options {joinAbove = 0} $ \sediment -> do
+        untilIdle (maintain sediment) `shouldReturn` Right [Joined "ids", Joined "last", Joined "acts"]
+        tiersAre [Base] [Base, Base]
+    forM_ [("ids", [".1.idx", ".1.dir"]), ("last", [".1.run", ".1.keys"]), ("acts", [".1.run", ".1.keys"])] $ \(name, suffixes) ->
+      forM_ (map (fileOf name) suffixes) $ \file ->
+        it ("stop a fold that would read a damaged " <> file) $ withFolder $ \folder -> do
+          let steps = take 9 (fixedSteps 0)
+          withOpen folder schema options $ \sediment -> do
+            mapM_ (pushed sediment >=> release) (take 7 steps)
+            maintain sediment `shouldReturn` Right (Folded 2)
+            mapM_ (pushed sediment >=> release) (drop 7 steps)
+            stopsAtDamage folder sediment file
+            -- With the byte as it was, the same fold goes through
+            maintain sediment `shouldReturn` Right (Folded 2)
+            readsAre sediment (modelOf steps)
+    forM_ [("ids", [".idx", ".dir"]), ("last", [".run", ".keys"]), ("acts", [".run", ".keys"])] $ \(name, suffixes) ->
+      forM_ [fileOf name (tier <> suffix) | tier <- [".0", ".1"], suffix <- suffixes] $ \file ->
+        it ("stop a join that would read a damaged " <> file) $ withFolder $ \folder -> do
+          let contents
+                | name == "ids" = emptyContents {indexEntries = Map.fromList [(name, [[(key, BS.drop 3 key <> "b")], [(key, BS.drop 3 key <> "r")]])]}
+                | otherwise = emptyContents {runRecords = Map.fromList [(name, [[("\0\0", "Sa"), ("\0\1", "Sb")], [("\0\1", "Ac")]])]}
+              key = idKey 1
+          seed <- maybe (fail "seed") pure (seedFromBytes (BS.replicate 16 7))
+          _ <- writeFolder folder schema options.keep seed contents
+          withOpen folder schema options {joinAbove = 0} $ \sediment -> do
+            stopsAtDamage folder sediment file
+            untilIdle (maintain sediment) `shouldReturn` Right [Joined name]
+            readsAre sediment Model {files = contents, steps = []}
 
   describe "a crash in a fold or a join (test 2)" $ do
     modifyMaxSuccess (const 10) $
@@ -343,6 +387,29 @@ validStep branch model raw =
     action _ byte = "A" <> BS.singleton byte
 
 -- * Helpers
+
+-- | Changes the last byte of a file of an open folder, and checks that
+-- upkeep, called twice, fails and names the file; that the folder holds
+-- the same files with the same bytes; and that the reads are the same.
+-- Then puts the byte back.
+stopsAtDamage :: FilePath -> Sediment -> FilePath -> Expectation
+stopsAtDamage folder sediment file = do
+  let path = folder </> file
+      held = listDirectory folder >>= mapM (\name -> (,) name <$> BS.readFile (folder </> name)) . List.sort
+  good <- BS.readFile path
+  (start, end) <- maybe (fail (file <> " is empty")) pure (BS.unsnoc good)
+  BS.writeFile path (BS.snoc start (end + 1))
+  before' <- held
+  seen <- withCurrent sediment (observe sediment)
+  forM_ [1 .. 2 :: Int] $ \_ -> do
+    maintain sediment >>= \case
+      Left (FileDamaged why) -> do
+        why `shouldContain` (path <> " is damaged")
+        why `shouldContain` "build the folder again"
+      other -> expectationFailure ("upkeep on a damaged " <> file <> ": " <> show other)
+    held `shouldReturn` before'
+    withCurrent sediment (observe sediment) `shouldReturn` seen
+  BS.writeFile path good
 
 readsAre :: Sediment -> Model -> Expectation
 readsAre sediment model = withCurrent sediment $ \view -> firstDifference model <$> observe sediment view `shouldReturn` Nothing

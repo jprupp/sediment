@@ -29,6 +29,11 @@
 --     * a hash index: 'addIndex' takes files of its records, a key and
 --       a payload each, in any order.
 --
+--    The files of a run and of an index never change once written: each
+--    is read back once, from the cache of the system while it is still
+--    there, for the checksum that the manifest holds
+--    ("Sediment.Checksum").
+--
 -- 3. 'commit' checks that every table of the schema was built and that
 --    each file has the size of its count; has the system write every
 --    file and the names of the folder to the drive; and only then
@@ -95,6 +100,7 @@ import Data.Map.Strict qualified as Map
 import Data.Vector qualified as V
 import Data.Vector.Unboxed qualified as VU
 import Data.Word (Word64)
+import Sediment.Checksum (Checksum, checksumFile)
 import Sediment.Drive (removeIfThere, syncFolder, syncTogether, writeDurably)
 import Sediment.HashIndex (Directory, HashLayout (..), KeyCut (..), buildIndex, buildPart, directoryBytes, directoryOf, layoutFor, recordOf)
 import Sediment.Lock (LockFailure, releaseLock, takeLock)
@@ -124,16 +130,26 @@ data Builder = Builder
 
 -- | What a build has done so far.
 data State = State
-  { -- | the runs begun, and the bytes of each one ended
-    runsBegun :: !(Map Name (Maybe Word64)),
-    -- | the indexes begun, and the bucket bits and the count of records
-    -- of each one built
-    indexesBegun :: !(Map Name (Maybe (HashLayout, Word64))),
+  { -- | the runs begun, and the bytes of each one ended, with the
+    -- checksums of its two files
+    runsBegun :: !(Map Name (Maybe (Word64, Sums))),
+    -- | the indexes begun, and the layout and the count of records of
+    -- each one built, with the checksums of its two files
+    indexesBegun :: !(Map Name (Maybe (HashLayout, Word64, Sums))),
     -- | what went wrong, the last first
     failures :: ![BuildFailure],
     -- | whether 'commit' or 'abandon' was called
     finished :: !Bool
   }
+
+-- | The checksums of the two files of a run or of an index: its records,
+-- then its table.
+type Sums = (Checksum, Checksum)
+
+-- | Reads the two files of a run or of an index back, once they are
+-- closed, for their checksums.
+sumsOf :: FilePath -> FilePath -> IO Sums
+sumsOf records table = (,) <$> checksumFile records <*> checksumFile table
 
 -- | Why a build was refused or failed.
 data BuildFailure
@@ -277,7 +293,8 @@ failed builder failure = modifyMVar_ builder.state (\state -> pure state {failur
 -- tier keeps no deletion. The records go from one thread. A record that
 -- is refused is noted, the records after it are not taken, and 'commit'
 -- gives the reason. Ending the run closes its file and writes its table
--- of first keys; a second end does nothing.
+-- of first keys, then reads both back once for their checksums; a second
+-- end does nothing.
 addRun :: Builder -> Name -> IO (ByteString -> ByteString -> IO (), IO ())
 addRun builder name = case [spec | spec <- builder.schema.runs, spec.name == name] of
   [] -> failed builder (NotInSchema name) >> pure ignored
@@ -325,9 +342,9 @@ addRun builder name = case [spec | spec <- builder.schema.runs, spec.name == nam
                   (Just reason, _) -> failed builder (BadTable name reason)
                   (Nothing, Left reason) -> failed builder (BadTable name reason)
                   (Nothing, Right keys) ->
-                    try @IOException (BS.writeFile keysPath (storedKeys keys)) >>= \case
+                    try @IOException (BS.writeFile keysPath (storedKeys keys) >> sumsOf path keysPath) >>= \case
                       Left e -> failed builder (DriveFailed (show e))
-                      Right () -> modifyMVar_ builder.state (\state -> pure state {runsBegun = Map.insert name (Just (fromIntegral (keysEnd keys))) state.runsBegun})
+                      Right sums -> modifyMVar_ builder.state (\state -> pure state {runsBegun = Map.insert name (Just (fromIntegral (keysEnd keys), sums)) state.runsBegun})
       pure (put, end)
 
 -- | The most bytes of the cut records of a part of a hash index that
@@ -364,9 +381,9 @@ addIndexWith partBytes builder name paths = case [spec | spec <- builder.schema.
           Right (Right built) -> modifyMVar_ builder.state (\state -> pure state {indexesBegun = Map.insert name (Just built) state.indexesBegun})
 
 -- | Writes the index file and the directory of an index from the files
--- of its records: its layout and its count of records, or why the
--- files are not its records.
-writeIndex :: Int -> Seed -> IndexSpec -> [FilePath] -> FilePath -> FilePath -> IO (Either String (HashLayout, Word64))
+-- of its records: its layout, its count of records and the checksums of
+-- the two, or why the files are not its records.
+writeIndex :: Int -> Seed -> IndexSpec -> [FilePath] -> FilePath -> FilePath -> IO (Either String (HashLayout, Word64, Sums))
 writeIndex partBytes seed spec paths indexPath directoryPath = do
   sizes <- forM paths (fmap (fromIntegral . fileSize) . getFileStatus)
   case [path | (path, size) <- zip paths sizes, size `mod` inSize /= 0] of
@@ -389,7 +406,8 @@ writeIndex partBytes seed spec paths indexPath directoryPath = do
         Left why -> pure (Left why)
         Right directory -> do
           BS.writeFile directoryPath (directoryBytes directory)
-          pure (Right (layout, fromIntegral count))
+          sums <- sumsOf indexPath directoryPath
+          pure (Right (layout, fromIntegral count, sums))
   where
     inSize = spec.keySize + spec.payload
     cutSize = 8 + spec.payload
@@ -536,14 +554,14 @@ commitWith syncs builder finish = do
         file <- named (slotsFile spec.name)
         pure SlotsEntry {name = spec.name, file, recordSize = spec.recordSize, stampSize = spec.stampSize, count, bound}
       indexes <- forM schema.indexes $ \spec -> case Map.lookup spec.name state.indexesBegun of
-        Just (Just (layout, count)) -> do
+        Just (Just (layout, count, (checksum, directoryChecksum))) -> do
           (file, directory) <- named (indexFiles spec.name 0)
-          pure IndexEntry {name = spec.name, tier = Base, file, directory, bucketBits = layout.bucketBits, fingerprint = layout.fingerprintSize, payload = spec.payload, count, seeded = spec.seeded}
+          pure IndexEntry {name = spec.name, tier = Base, file, directory, bucketBits = layout.bucketBits, fingerprint = layout.fingerprintSize, payload = spec.payload, count, checksum, directoryChecksum, seeded = spec.seeded}
         _ -> Left (NotBuilt spec.name)
       runs <- forM schema.runs $ \spec -> case Map.lookup spec.name state.runsBegun of
-        Just (Just bytes) -> do
+        Just (Just (bytes, (checksum, keysChecksum))) -> do
           (file, keys) <- named (runFiles spec.name 0)
-          pure RunEntry {name = spec.name, tier = Base, file, keys, keySize = spec.keySize, count = bytes}
+          pure RunEntry {name = spec.name, tier = Base, file, keys, keySize = spec.keySize, count = bytes, checksum, keysChecksum}
         Just Nothing -> Left (BadTable spec.name "the run was not ended")
         Nothing -> Left (NotBuilt spec.name)
       pure

@@ -175,6 +175,7 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (maybeToList)
 import Data.Word (Word64)
 import Sediment.Array (recordsAt)
+import Sediment.Checksum (checksumBytes)
 import Sediment.Drive (removeDurably, syncFile, syncFolder, syncTogether, writeDurably)
 import Sediment.File (Expected (..), File (..), openPart)
 import Sediment.Fold (removeUnnamed)
@@ -543,7 +544,12 @@ data Maintained
 
 -- | Why a fold or a join failed, in words. The folder is left as its
 -- manifest says: the next 'open' takes it back.
-newtype FoldFailure = FoldFailure String
+data FoldFailure
+  = FoldFailure !String
+  | -- | a file that the fold or the join had to read is not what was
+    -- written: which one, in words. Nothing was changed, and every later
+    -- call fails the same way: the data must be built again.
+    FileDamaged !String
   deriving (Eq, Show)
 
 -- * Views
@@ -1033,13 +1039,15 @@ createEmpty folder schema options = do
   seed <- newSeed
   case build seed of
     Left why -> pure (Left why)
-    Right (manifest, files) -> do
+    Right (summed, files) -> do
+      manifest <- summed
       forM_ files $ \(name, bytes) -> BS.writeFile (folder </> fileNameText name) bytes
       syncTogether folder (map (fileNameText . fst) files)
       case encodeManifest manifest of
         Left why -> pure (Left why)
         Right bytes -> Right manifest <$ writeDurably (folder </> manifestName) bytes
   where
+    -- The manifest, once its checksums are computed, and the files
     build seed = do
       arrays <- forM schema.arrays $ \spec -> do
         file <- named spec.name ".arr"
@@ -1053,26 +1061,37 @@ createEmpty folder schema options = do
         let layout = layoutFor [] 0 spec.payload (if spec.seeded then Seeded seed else AsIs)
         (bytes, built) <- buildIndex layout BS.empty
         pure
-          ( IndexEntry {name = spec.name, tier = Base, file, directory, bucketBits = layout.bucketBits, fingerprint = layout.fingerprintSize, payload = spec.payload, count = 0, seeded = spec.seeded},
+          ( do
+              checksum <- checksumBytes bytes
+              directoryChecksum <- checksumBytes (directoryBytes built)
+              pure IndexEntry {name = spec.name, tier = Base, file, directory, bucketBits = layout.bucketBits, fingerprint = layout.fingerprintSize, payload = spec.payload, count = 0, checksum, directoryChecksum, seeded = spec.seeded},
             [(file, bytes), (directory, directoryBytes built)]
           )
       runs <- forM schema.runs $ \spec -> do
         file <- named spec.name ".0.run"
         keys <- named spec.name ".0.keys"
-        pure (RunEntry {name = spec.name, tier = Base, file, keys, keySize = spec.keySize, count = 0}, [(file, BS.empty), (keys, BS.empty)])
-      let manifest =
-            Manifest
-              { generation = 0,
-                seed,
-                keep = options.keep,
-                step = Nothing,
-                arrays = map fst arrays,
-                slots = map fst slots,
-                indexes = map fst indexes,
-                runs = map fst runs,
-                tags = []
-              }
-      pure (manifest, concatMap snd arrays <> concatMap snd slots <> concatMap snd indexes <> concatMap snd runs)
+        pure
+          ( do
+              checksum <- checksumBytes BS.empty
+              pure RunEntry {name = spec.name, tier = Base, file, keys, keySize = spec.keySize, count = 0, checksum, keysChecksum = checksum},
+            [(file, BS.empty), (keys, BS.empty)]
+          )
+      let summed = do
+            indexEntries <- mapM fst indexes
+            runEntries <- mapM fst runs
+            pure
+              Manifest
+                { generation = 0,
+                  seed,
+                  keep = options.keep,
+                  step = Nothing,
+                  arrays = map fst arrays,
+                  slots = map fst slots,
+                  indexes = indexEntries,
+                  runs = runEntries,
+                  tags = []
+                }
+      pure (summed, concatMap snd arrays <> concatMap snd slots <> concatMap snd indexes <> concatMap snd runs)
     named :: Name -> String -> Either String FileName
     named name suffix = maybe (Left ("no file can be named after " <> show name)) Right (fileName (BC.unpack name <> suffix))
 
