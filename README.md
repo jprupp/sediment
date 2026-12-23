@@ -129,7 +129,7 @@ example folder = do
 | `Sediment.Recent` | The recent layer: the steps above the settled ones as one immutable value, in segments of sorted records merged by size; push, rollback, take-oldest for a fold, and reads that combine the few records of a key. |
 | `Sediment.Settle` | `maintain`: the fold of the oldest steps into the files, and the join of a recent tier into its base. |
 | `Sediment.Fold` | What a fold shares with any store: the recent run written again, and the removal of files that no manifest names. |
-| `Sediment.Join` | Reads of the spans of keys across the base and the recent layer. |
+| `Sediment.Join` | Reads of the spans of keys across the base and the recent tier of a run, for a join. |
 | `Sediment.Manifest` | The manifest: lines of words, a version, and the checks of its lines. Its rename is the commit. |
 | `Sediment.Manifest.Typed` | The manifest of a folder as a value, version 3: generation, seed, step, and every array, slots table, index and run with its files, counts and checksums. |
 | `Sediment.Checksum` | XXH64 of a file, read in pieces (about 1 MiB of memory). |

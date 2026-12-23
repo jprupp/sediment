@@ -24,11 +24,13 @@
 --
 -- The join cuts both tiers at the same keys ('placesOf'), so that each
 -- part of the new base is the merge of a part of the base and the part
--- of the recent run with the same keys ('spans', 'readSpan'). The parts
--- are merged by several threads, each writing its part at its place in
--- the new file ('writeBytes'): the place of a part is the sum of the
--- places of its two halves. A file that does not hold what a join reads
--- ends the join with a t'Defect', thrown in its threads.
+-- of the recent run with the same keys ('spans', 'readSpan'). Sediment's
+-- own join ("Sediment.Settle") merges the parts one after the other. A
+-- store with a join of its own, as haskoin-indexer, may merge them in
+-- several threads, each writing its part at its place in the new file
+-- ('writeBytes'): the place of a part is the sum of the places of its two
+-- halves. A file that does not hold what a join reads ends the join with
+-- a t'Defect'.
 module Sediment.Join
   ( -- * The tiers of a kind
     Sorted (..),
@@ -75,7 +77,7 @@ data SortedPair = SortedPair
   }
 
 -- | A file of a store that does not hold what a join reads: the reason.
--- Thrown in the threads of a join, and given as its failure.
+-- Thrown in a join, and given as its failure.
 newtype Defect = Defect String
   deriving (Show)
 

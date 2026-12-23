@@ -14,10 +14,13 @@
 -- files. It writes, in this order: its undo list ("Sediment.Slots"); the
 -- records that it adds to the arrays and the slot files, past the counts
 -- of the manifest ("Sediment.Array"); the slots that it fills in place;
--- the new recent run of each sorted kind, under a new name
--- ('writeRecent'); and last the manifest, which is the one commit. Then
--- it deletes its undo list and the files that the manifest no longer
--- names ('removeUnnamed').
+-- the new recent run of each sorted kind, under a new name; and last the
+-- manifest, which is the one commit. Then it deletes its undo list and
+-- the files that the manifest no longer names ('removeUnnamed').
+--
+-- Sediment's own fold ("Sediment.Settle") writes the recent runs in
+-- pieces of its own. 'writeRecent' is for a store that runs a fold of
+-- its own, as haskoin-indexer does.
 module Sediment.Fold
   ( writeRecent,
     removeUnnamed,
@@ -41,11 +44,6 @@ import System.FilePath ((</>))
 -- the part becomes: its bytes, and their table. The records of a key are
 -- all in one part, so the table of the file is the tables of the parts,
 -- one after the other ('concatKeys'), and a block starts at each part.
---
--- In haskoin-indexer, a fold went through the records one by one before,
--- in lists: 2.2 s and 33 GB of the heap for the 44 million records of
--- the 531 MB recent file of ids of mainnet after 69 days, with nothing to
--- change.
 writeRecent ::
   -- | writes the next bytes of the new file
   (ByteString -> IO ()) ->
