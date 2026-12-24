@@ -103,7 +103,9 @@ import Data.Bits (shiftL, shiftR, (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Builder (byteString, toLazyByteString, word32BE, word64BE)
+import Data.ByteString.Internal (createAndTrim')
 import Data.ByteString.Lazy qualified as BL
+import Data.ByteString.Unsafe (unsafeDrop, unsafeTake, unsafeUseAsCString)
 import Data.List qualified as List
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
@@ -111,11 +113,15 @@ import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (mapMaybe, maybeToList)
 import Data.Vector.Storable qualified as VS
+import Data.Vector.Storable.Mutable qualified as VSM
 import Data.Word (Word32, Word64)
+import Foreign.Marshal.Utils (copyBytes)
+import Foreign.Ptr (castPtr, plusPtr)
 import Sediment.Key (compareAt, firstRecordWhere)
 import Sediment.Key.Unchecked (SoughtKey (..), soughtKey, word64At)
 import Sediment.Schema
 import Sediment.Slots (SlotShape (recordSize), emptyStamp, slotShape, stampOf)
+import System.IO.Unsafe (unsafePerformIO)
 
 -- | The step and the counts of the files beneath the layer.
 data Floor = Floor
@@ -688,19 +694,21 @@ sortedTable keySize = tableOf keySize . List.sortOn (.key)
 
 -- | A table of records already in order.
 tableOf :: Int -> [Rec] -> Table
-tableOf keySize recs = table
+tableOf keySize recs =
+  withIndex
+    keySize
+    (BL.toStrict (toLazyByteString (foldMap encode recs)))
+    (VS.fromList (drop 1 (List.scanl' (+) 0 (map recordSize recs))))
   where
-    -- its index is made from its other fields
-    table = plain {index = bucketsOf plain}
-    plain =
-      Table
-        { keySize,
-          bytes = BL.toStrict (toLazyByteString (foldMap encode recs)),
-          ends = VS.fromList (drop 1 (List.scanl' (+) 0 (map recordSize recs))),
-          index = Nothing
-        }
     encode r = byteString r.key <> word32BE r.height <> byteString r.value
     recordSize r = BS.length r.key + 4 + BS.length r.value
+
+-- | A table of the bytes of its records and of where each ends, with the
+-- index that is made from them.
+withIndex :: Int -> ByteString -> VS.Vector Int -> Table
+withIndex keySize bytes ends = plain {index = bucketsOf plain}
+  where
+    plain = Table {keySize, bytes, ends, index = Nothing}
 
 bucketsOf :: Table -> Maybe Buckets
 bucketsOf table
@@ -737,12 +745,16 @@ recordAt :: Table -> Int -> Rec
 recordAt table i =
   Rec
     { key = BS.take table.keySize raw,
-      height = word32Of (BS.take 4 (BS.drop table.keySize raw)),
+      height = heightAt table i,
       value = valueAt table i
     }
   where
     start = recordStart table i
     raw = BS.take (table.ends VS.! i - start) (BS.drop start table.bytes)
+
+-- | The height of the step of a record.
+heightAt :: Table -> Int -> Word32
+heightAt table i = word32Of (BS.take 4 (BS.drop (recordStart table i + table.keySize) table.bytes))
 
 -- | The value of a record of a table, which must have it, as in
 -- 'recordStart'.
@@ -800,11 +812,77 @@ mergeRecs (x : xs) (y : ys)
   | (y.key, y.height) < (x.key, x.height) = y : mergeRecs (x : xs) ys
   | otherwise = x : mergeRecs xs (y : ys)
 
+-- | One table of an older and a newer one: the steps of the newer all come
+-- after those of the older, so on a tie of the keys the older goes first.
+-- The largest merge has the records of 64 blocks, so they go from bytes to
+-- bytes, with no object of the heap for a record.
 mergeTables :: Table -> Table -> Table
-mergeTables older newer = tableOf older.keySize (mergeRecs (allRecords older) (allRecords newer))
+mergeTables older newer
+  | tableSize newer == 0 = older
+  | tableSize older == 0 = newer
+  | otherwise = written older.keySize (tableSize older + tableSize newer) (BS.length older.bytes + BS.length newer.bytes) go
+  where
+    go :: (Table -> Int -> Int -> Int -> IO Int) -> IO Int
+    go put = loop 0 0 0
+      where
+        loop !i !j !at
+          | i == tableSize older = rest newer j i at
+          | j == tableSize newer = rest older i j at
+          | keyOrder older i newer j == GT = put newer j (i + j) at >>= loop i (j + 1)
+          | otherwise = put older i (i + j) at >>= loop (i + 1) j
+        -- the records of one table from a rank up, with the count of the
+        -- other's before them
+        rest table !k !others !at
+          | k == tableSize table = pure (k + others)
+          | otherwise = put table k (k + others) at >>= rest table (k + 1) others
 
+-- | How the keys of two records compare, of tables with one size of keys.
+keyOrder :: Table -> Int -> Table -> Int -> Ordering
+keyOrder a i b j
+  | size >= 8 = case compare (word64At a.bytes from) (word64At b.bytes from') of
+      EQ | size > 8 -> compareRest (size - 8) (from + 8) (from' + 8)
+      order -> order
+  | otherwise = compareRest size from from'
+  where
+    size = a.keySize
+    from = recordStart a i
+    from' = recordStart b j
+    compareRest count x y = compare (slice count x a.bytes) (slice count y b.bytes)
+    slice count at = unsafeTake count . unsafeDrop at
+{-# INLINE keyOrder #-}
+
+-- | The records of a table whose steps are to be kept.
 filterTable :: (Word32 -> Bool) -> Table -> Table
-filterTable keep table = tableOf table.keySize (filter (keep . (.height)) (allRecords table))
+filterTable keep table = written table.keySize (tableSize table) (BS.length table.bytes) $ \put ->
+  let loop !i !kept !at
+        | i == tableSize table = pure kept
+        | keep (heightAt table i) = put table i kept at >>= loop (i + 1) (kept + 1)
+        | otherwise = loop (i + 1) kept at
+   in loop 0 0 0
+
+-- | A table of at most so many records and bytes, written by an action
+-- that gives the count of its records. It writes them in order, with a
+-- function that copies a record of a table, by its rank there, to a rank
+-- and a place, and gives the place after it.
+written :: Int -> Int -> Int -> ((Table -> Int -> Int -> Int -> IO Int) -> IO Int) -> Table
+written keySize most mostBytes write = unsafePerformIO $ do
+  ends <- VSM.unsafeNew most
+  (bytes, count) <- createAndTrim' mostBytes $ \out -> do
+    let put table i rank at = do
+          let start = recordStart table i
+              size = VS.unsafeIndex table.ends i - start
+          unsafeUseAsCString (unsafeDrop start table.bytes) $ \from ->
+            copyBytes (out `plusPtr` at) (castPtr from) size
+          VSM.unsafeWrite ends rank (at + size)
+          pure (at + size)
+        {-# INLINE put #-}
+    count <- write put
+    size <- if count == 0 then pure 0 else VSM.unsafeRead ends (count - 1)
+    pure (0, size, count)
+  -- a copy when fewer were kept, so that it does not hold the room of all
+  kept <- VS.unsafeFreeze (VSM.unsafeTake count ends)
+  pure (withIndex keySize bytes (if count == most then kept else VS.force kept))
+{-# INLINE written #-}
 
 -- | The records of each key combined, older first, in key order.
 combineGroups :: (ByteString -> ByteString -> ByteString -> ByteString) -> [Rec] -> [(ByteString, ByteString)]

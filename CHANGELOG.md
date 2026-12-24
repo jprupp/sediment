@@ -12,6 +12,8 @@ and this project adheres to the
 
 - A run in writing no longer keeps about a byte of memory for each byte
   written: a run of 400 MB held 396 MiB, and now 4.
+- The recent layer merges its segments from bytes to bytes, with no object of
+  the heap for a record: a push that merges many blocks takes far less time.
 
 ### Added
 
