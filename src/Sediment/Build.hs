@@ -30,7 +30,7 @@
 --       a build, and has several tasks make and write them at once: for a
 --       run of many gigabytes.
 --     * a hash index: 'addIndex' takes files of its records, a key and
---       a payload each, in any order.
+--       a payload each, in any order, and has several tasks build it.
 --
 --    The files of a run and of an index never change once written: the
 --    manifest holds a checksum of each ("Sediment.Checksum"), which is
@@ -56,13 +56,12 @@
 --
 -- == A hash index too large for memory
 --
--- The records of an index go through its cut first ('recordOf', seeded
--- or not), so the caller cannot know their buckets. 'addIndex' reads the
--- files of the caller once and spreads the cut records over parts by the
--- first bits of their bucket, each part a range of buckets small enough
--- to sort in memory; then sorts each part ('buildPart') and writes it at
--- the end of the index, in the order of the buckets. An index whose cut
--- records fit in one part is built in memory with no file between.
+-- The records of an index go through its cut first (seeded or not), so the
+-- caller cannot know their buckets. 'addIndex' reads the files of the caller
+-- once and spreads the cut records over parts by the first bits of their
+-- bucket, each part a range of buckets small enough to sort in memory. It
+-- then builds the parts and writes each at its place in the index. Several
+-- tasks share both steps ("Sediment.IndexParts").
 module Sediment.Build
   ( -- * A build
     Builder,
@@ -91,23 +90,20 @@ module Sediment.Build
 where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar)
-import Control.Exception (IOException, bracket, finally, mask, onException, try)
-import Control.Monad (foldM, forM, forM_, unless, when)
-import Data.Bits (shiftL, shiftR, (.|.))
+import Control.Exception (IOException, finally, mask, onException, try)
+import Control.Monad (forM, forM_, unless, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
-import Data.ByteString.Unsafe (unsafeIndex)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (group, sort)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Vector qualified as V
-import Data.Vector.Unboxed qualified as VU
 import Data.Word (Word64)
 import Sediment.Blocks (closeBlockWriter, openBlockWriter, writeBlockRecord)
-import Sediment.Checksum (Checksum, addBytes, checksumBytes, checksumSoFar, noBytes)
+import Sediment.Checksum (Checksum, checksumBytes)
 import Sediment.Drive (removeIfThere, syncFolder, syncTogether, writeDurably)
-import Sediment.HashIndex (Directory, HashLayout (..), KeyCut (..), buildIndex, buildPart, directoryBytes, directoryOf, layoutFor, recordOf)
+import Sediment.HashIndex (HashLayout (..), KeyCut (..), directoryBytes, layoutFor)
+import Sediment.IndexParts (writeIndexParts)
 import Sediment.Lock (LockFailure, releaseLock, takeLock)
 import Sediment.Manifest (FileName, fileNameText)
 import Sediment.Manifest.Typed
@@ -130,7 +126,6 @@ import Sediment.Seeded (Seed, newSeed)
 import Sediment.Slots (emptyStamp, slotShape)
 import System.Directory (createDirectoryIfMissing, doesFileExist, listDirectory)
 import System.FilePath ((</>))
-import System.IO (BufferMode (BlockBuffering), Handle, IOMode (ReadMode, WriteMode), hClose, hSetBuffering, openBinaryFile, withBinaryFile)
 import System.Posix.Files (fileSize, getFileStatus)
 import System.Posix.Types (Fd)
 
@@ -391,23 +386,32 @@ endRun builder name size sums =
     pure state {runsBegun = Map.insert name (Just (fromIntegral size, sums)) state.runsBegun}
 
 -- | The most bytes of the cut records of a part of a hash index that
--- 'addIndex' sorts in memory at once: 256 MiB. The sort and the part
--- built from it take about three times as much.
+-- 'addIndex' sorts in memory at once: 256 MiB. A part takes no more memory
+-- than its cut records.
 indexPartBytes :: Int
 indexPartBytes = 256 * 1024 * 1024
 
 -- | Builds a hash index from files of its records, each a key of the key
 -- size of the index then a payload of its size, in any order, with the
--- seed of the build for a seeded index. The files are only read. A file
--- that is not whole records, or that cannot be read, is noted, and
+-- seed of the build for a seeded index: at most this count of tasks at
+-- once, which share this many bytes of memory. The files are only read. A
+-- file that is not whole records, or that cannot be read, is noted, and
 -- 'commit' gives the reason.
-addIndex :: Builder -> Name -> [FilePath] -> IO ()
+--
+-- The files of the index have the same bytes for any count of tasks and any
+-- memory. A part of the index has up to 256 MiB of cut records (the first 8
+-- bytes of a key, or of its hash, and the payload), and as many are built at
+-- once as fit in the memory: one at least, also when it is larger.
+addIndex :: Builder -> Name -> Int -> Int -> [FilePath] -> IO ()
 addIndex = addIndexWith indexPartBytes
 
--- | 'addIndex' with the most bytes of cut records of a part that is
--- sorted in memory (@indexPartBytes@).
-addIndexWith :: Int -> Builder -> Name -> [FilePath] -> IO ()
-addIndexWith partBytes builder name paths = case [spec | spec <- builder.schema.indexes, spec.name == name] of
+-- | 'addIndex' with the most bytes of cut records of a part. Smaller parts
+-- let more tasks work in the same memory. The size of a part changes nothing
+-- in the index but the order of keys with the same first 8 bytes (of their
+-- hash, in a seeded index). Each part is an open file while the records are
+-- spread.
+addIndexWith :: Int -> Builder -> Name -> Int -> Int -> [FilePath] -> IO ()
+addIndexWith partBytes builder name tasks memory paths = case [spec | spec <- builder.schema.indexes, spec.name == name] of
   [] -> failed builder (NotInSchema name)
   spec : _ -> do
     begun <- modifyMVar builder.state $ \state ->
@@ -418,7 +422,7 @@ addIndexWith partBytes builder name paths = case [spec | spec <- builder.schema.
     when begun $ case indexFiles name 0 of
       Left why -> failed builder (BadSchema why)
       Right (file, directory) ->
-        try @IOException (writeIndex partBytes builder.seed spec paths (builder.folder </> fileNameText file) (builder.folder </> fileNameText directory)) >>= \case
+        try @IOException (writeIndex partBytes tasks memory builder.seed spec paths (builder.folder </> fileNameText file) (builder.folder </> fileNameText directory)) >>= \case
           Left e -> failed builder (DriveFailed (show e))
           Right (Left why) -> failed builder (BadTable name why)
           Right (Right built) -> modifyMVar_ builder.state (\state -> pure state {indexesBegun = Map.insert name (Just built) state.indexesBegun})
@@ -426,98 +430,22 @@ addIndexWith partBytes builder name paths = case [spec | spec <- builder.schema.
 -- | Writes the index file and the directory of an index from the files
 -- of its records: its layout, its count of records and the checksums of
 -- the two, or why the files are not its records.
-writeIndex :: Int -> Seed -> IndexSpec -> [FilePath] -> FilePath -> FilePath -> IO (Either String (HashLayout, Word64, Sums))
-writeIndex partBytes seed spec paths indexPath directoryPath = do
+writeIndex :: Int -> Int -> Int -> Seed -> IndexSpec -> [FilePath] -> FilePath -> FilePath -> IO (Either String (HashLayout, Word64, Sums))
+writeIndex partBytes tasks memory seed spec paths indexPath directoryPath = do
   sizes <- forM paths (fmap (fromIntegral . fileSize) . getFileStatus)
   case [path | (path, size) <- zip paths sizes, size `mod` inSize /= 0] of
     path : _ -> pure (Left (path <> " is not whole records of " <> show inSize <> " bytes"))
     [] -> do
       let count = sum sizes `div` inSize
           layout = layoutFor [] count spec.payload (if spec.seeded then Seeded seed else AsIs)
-          -- The fewest first bits of the buckets that cut the records in
-          -- parts of partBytes at most, and no more bits than the buckets
-          partBits = length (takeWhile (\b -> count * cutSize > max 1 partBytes * 2 ^ b) [0 .. layout.bucketBits - 1])
-      result <-
-        if partBits == 0
-          then do
-            records <- BS.concat . concat <$> forM paths (\path -> cutFile layout path (\cut -> pure [cut]))
-            case buildIndex layout records of
-              Left why -> pure (Left why)
-              Right (index, directory) -> Right (directory, checksumBytes index) <$ BS.writeFile indexPath index
-          else inParts layout partBits
-      case result of
-        Left why -> pure (Left why)
-        Right (directory, indexSum) -> do
-          let bytes = directoryBytes directory
-          BS.writeFile directoryPath bytes
-          pure (Right (layout, fromIntegral count, (indexSum, checksumBytes bytes)))
+      (directory, indexSum) <- writeIndexParts indexPath layout spec.keySize partBytes tasks memory (zip paths sizes)
+      let bytes = directoryBytes directory
+          -- Made now, so that the build does not keep the directory
+          !directorySum = checksumBytes bytes
+      BS.writeFile directoryPath bytes
+      pure (Right (layout, fromIntegral count, (indexSum, directorySum)))
   where
     inSize = spec.keySize + spec.payload
-    cutSize = 8 + spec.payload
-    -- The cut records of a file, chunk by chunk, each chunk given to an
-    -- action, whose answers are joined in order
-    cutFile :: HashLayout -> FilePath -> (ByteString -> IO [a]) -> IO [a]
-    cutFile layout path each = withBinaryFile path ReadMode $ \handle -> do
-      let chunk = inSize * max 1 (4 * 1024 * 1024 `div` inSize)
-          go answers = do
-            bytes <- BS.hGet handle chunk
-            if BS.null bytes
-              then pure (concat (reverse answers))
-              else do
-                cut <- either (ioError . userError . ((path <> ": ") <>)) pure (cutChunk layout bytes)
-                answer <- each cut
-                go (answer : answers)
-      go []
-    cutChunk layout bytes =
-      BS.concat
-        <$> mapM
-          (\i -> let record = BS.drop (i * inSize) bytes in recordOf layout (BS.take spec.keySize record) (BS.take spec.payload (BS.drop spec.keySize record)))
-          [0 .. BS.length bytes `div` inSize - 1]
-    -- The cut records spread over the files of the parts by the first
-    -- bits of their buckets, then each part sorted and written at the end
-    -- of the index, in the order of the buckets
-    inParts :: HashLayout -> Int -> IO (Either String (Directory, Checksum))
-    inParts layout partBits = do
-      let parts = 2 ^ partBits :: Int
-          partPath k = indexPath <> "." <> show k <> ".new"
-          bucketsOfPart = 2 ^ (layout.bucketBits - partBits) :: Int
-      flip finally (forM_ [0 .. parts - 1] (removeIfThere . partPath)) $ do
-        bracket (V.generateM parts (openBuffered . partPath)) (V.mapM_ hClose) $ \handles ->
-          forM_ paths $ \path -> cutFile layout path $ \cut -> do
-            forM_ [0 .. BS.length cut `div` cutSize - 1] $ \i -> do
-              let record = BS.take cutSize (BS.drop (i * cutSize) cut)
-              BS.hPut (handles V.! fromIntegral (prefixOf record `shiftR` (64 - partBits))) record
-            pure ([] :: [()])
-        built <- bracket (openBuffered indexPath) hClose $ \index ->
-          foldM
-            ( \done k -> case done of
-                Left why -> pure (Left why)
-                Right (counts, summing) -> do
-                  records <- BS.readFile (partPath k)
-                  removeIfThere (partPath k)
-                  case buildPart layout (k * bucketsOfPart) ((k + 1) * bucketsOfPart) records of
-                    Left why -> pure (Left why)
-                    Right (bytes, partCounts) -> do
-                      BS.hPut index bytes
-                      after <- addBytes summing bytes
-                      pure (Right (partCounts : counts, after))
-            )
-            (Right ([], noBytes))
-            [0 .. parts - 1]
-        case built of
-          Left why -> pure (Left why)
-          Right (counts, summing) -> do
-            indexSum <- checksumSoFar summing
-            pure ((,indexSum) <$> directoryOf layout (VU.concat (reverse counts)))
-    openBuffered :: FilePath -> IO Handle
-    openBuffered path = do
-      handle <- openBinaryFile path WriteMode
-      hSetBuffering handle (BlockBuffering (Just (64 * 1024)))
-      pure handle
-
--- | The first 8 bytes of a record, most significant first.
-prefixOf :: ByteString -> Word64
-prefixOf bytes = foldl (\n i -> n `shiftL` 8 .|. fromIntegral (unsafeIndex bytes i)) 0 [0 .. 7]
 
 -- | The writes to the drive of a commit, in their order: the files that
 -- the manifest names with the names of the folder, then the manifest.

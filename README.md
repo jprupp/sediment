@@ -172,6 +172,7 @@ example folder = do
 | `Sediment.Run` | A sorted run: records that start with a key of one size, in blocks of 4 kB at most, and the first key of each block in memory, so that a key takes one read. |
 | `Sediment.Blocks` | The file of a run: its blocks compressed, read and written. |
 | `Sediment.RunParts` | The files of a run written by several tasks at once, each a part of its records, with the checksums made meanwhile. |
+| `Sediment.IndexParts` | The file of a hash index written by several tasks at once, from files of its records in any order, within a given memory. |
 | `Sediment.Zstd` | One block compressed with zstd, and read back, with contexts that are used again. |
 | `Sediment.Key` | A key compared with the keys inside a string of records, eight bytes at a time, and the search of sorted records for a key. |
 | `Sediment.Packed` | Records of one size sorted in memory: the tip layer of haskoin-indexer, which is not the recent layer of the handle. |
@@ -187,7 +188,7 @@ example folder = do
 | `Sediment.File`, `Sediment.CacheFirst` | Files read at a place with `pread`, from the page cache first and from the drive only when needed. Never `mmap`. |
 | `Sediment.Parallel` | Many reads at once, with the reads already in memory done in the thread of the caller. |
 | `Sediment.Drive` | Durable writes, renames and syncs. |
-| `Sediment.Build` | The first build of a folder from nothing, in bulk, with its threads (`addRunParts` for a large run); `commit` writes the manifest. |
+| `Sediment.Build` | The first build of a folder from nothing, in bulk, with its threads (`addRunParts` for a large run, `addIndex` for an index); `commit` writes the manifest. |
 | `Sediment.Buckets`, `Sediment.Tasks` | The bucket files and the worker threads of a build. |
 | `Sediment.Lock`, `Sediment.Names` | `writer.lock` of the one writer, and the names of the files of a folder. |
 | `Sediment.Sort` | A sort of fixed-size records by a key at an offset, in C. |

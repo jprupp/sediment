@@ -17,6 +17,13 @@ and this project adheres to the
   program that knows only version 3 refuses the folder after that.
 - `Sediment.Build` makes the checksums of its files as it writes them, and reads
   no file back.
+- `Sediment.Build.addIndex` and `addIndexWith` take a count of tasks and the
+  memory that they share, and build the index on those tasks
+  (`Sediment.IndexParts`). The files have the same bytes as before, for any count
+  of tasks and any memory. A part of an index takes a third of the memory it
+  took, and an index of one part goes through a temporary file as well.
+- `Sediment.Drive.writeAt` names its place in the call of the system, so several
+  threads can write through one descriptor.
 - `closeBlockWriter` gives the checksum of the file with its table.
   `Sediment.Zstd.compressedAll`, of many blocks at once, replaces `compressed`.
 - `joinAbove` counts the bytes of the file of the recent tier, compressed.
@@ -38,6 +45,10 @@ and this project adheres to the
 - `Sediment.Checksum`: `noBytes`, `addBytes` and `checksumSoFar`, the checksum of a
   file that is being written. `Sediment.Run.movedKeys`: a piece of a table of
   first keys, for the place of its part in the file.
+- `Sediment.HashIndex.cutRecords` and `buildPartInPlace`: the records and a part of
+  a hash index made in memory of the caller, with no object of the heap for a
+  record. `Sediment.Seeded.keyedWord` (`keyed` as a number) and
+  `Sediment.Drive.startToDrive` serve them.
 - Checksums: the manifest is version 3. Each file that is never changed once
   written (`.idx`, `.dir`, `.run`, `.keys`) has an XXH64 in the manifest
   (`Sediment.Checksum`), taken when the file is written. A fold or a join checks

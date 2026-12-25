@@ -30,6 +30,7 @@ module Sediment.Seeded
 
     -- * The hashes
     keyed,
+    keyedWord,
     keyed128,
   )
 where
@@ -43,10 +44,8 @@ import Data.ByteString.Internal (unsafeCreate)
 import Data.ByteString.Unsafe (unsafeIndex)
 import Data.Char (digitToInt, intToDigit)
 import Data.Word (Word64, Word8, byteSwap64)
-import Foreign.Ptr (Ptr, castPtr, plusPtr)
-import Foreign.Storable (poke)
-import GHC.ByteOrder (ByteOrder (..), targetByteOrder)
-import Sediment.Key.Unchecked (word64At)
+import Foreign.Ptr (plusPtr)
+import Sediment.Key.Unchecked (pokeWord64, word64At)
 import System.IO (IOMode (ReadMode), withBinaryFile)
 
 -- | The key of the hash: 16 bytes. Its 'Show' hides them, so that a log
@@ -142,7 +141,12 @@ finish state = f0 `xor` f1 `xor` f2 `xor` f3
 -- reference prints the result least significant byte first: reverse its
 -- bytes to compare.) A key of any length is hashed.
 keyed :: Seed -> ByteString -> ByteString
-keyed seed message = word64Bytes (finish (xorV2 (absorb 0 seed message) 0xff))
+keyed seed message = unsafeCreate 8 (`pokeWord64` keyedWord seed message)
+
+-- | 'keyed' as a number, with no string made for it: for the many keys of
+-- a build.
+keyedWord :: Seed -> ByteString -> Word64
+keyedWord seed message = finish (xorV2 (absorb 0 seed message) 0xff)
 
 -- | The 16 bytes of a key under a seed: SipHash-2-4 with 128 bits of
 -- output, as the reference has it. The first 8 bytes are the first word
@@ -166,16 +170,6 @@ xorV2 (State v0 v1 v2 v3) x = State v0 v1 (v2 `xor` x) v3
 xorV1 :: State -> Word64 -> State
 xorV1 (State v0 v1 v2 v3) x = State v0 (v1 `xor` x) v2 v3
 {-# INLINE xorV1 #-}
-
--- | The 8 bytes of a number, most significant first.
-word64Bytes :: Word64 -> ByteString
-word64Bytes n = unsafeCreate 8 (`pokeWord64` n)
-
--- | Writes the 8 bytes of a number at a place, most significant first.
-pokeWord64 :: Ptr Word8 -> Word64 -> IO ()
-pokeWord64 out n = poke (castPtr out) $ case targetByteOrder of
-  LittleEndian -> byteSwap64 n
-  BigEndian -> n
 
 -- | The number of the so many bytes at a place, 8 at most, least
 -- significant first.

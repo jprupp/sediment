@@ -68,10 +68,9 @@ import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Foreign.Ptr (castPtr)
 import Sediment.Blocks (lastKeyOf, noBlocks, packRising, packed)
 import Sediment.Checksum (Checksum, Summing, addBytes, checksumSoFar, noBytes)
-import Sediment.Drive (withFd, writeAt)
+import Sediment.Drive (startToDrive, withFd, writeAt)
 import Sediment.Run (keysBlockCount, keysEnd, movedKeys, storedKeys)
 import Sediment.Tasks (giveRoom, inThreads, newRoom, takeRoom)
-import System.Posix.Fcntl (Advice (AdviceDontNeed), fileAdvise)
 import System.Posix.IO (OpenMode (WriteOnly))
 import System.Posix.Types (Fd)
 
@@ -174,17 +173,13 @@ writeRunParts path keysPath keySize tasks memory parts = do
       putMVar next.sums both
     broken why = ioError (userError ("Sediment: a run: " <> why))
 
--- | Writes strings one after the other from a place of a file, through a
--- descriptor that no other thread uses, and has the system start to write
--- them to the drive.
+-- | Writes strings one after the other from a place of a file, and has the
+-- system start to write them to the drive.
 writePieces :: FilePath -> Fd -> Int -> [ByteString] -> IO ()
 writePieces path file start pieces = do
   foldM_ one start pieces
-  -- Linux starts to write on this advice, and drops from its cache only what
-  -- is on the drive. A count of 0 would stand for the rest of the file.
-  when (size > 0) $ fileAdvise file (fromIntegral start) (fromIntegral size) AdviceDontNeed
+  startToDrive file start (sum (map BS.length pieces))
   where
-    size = sum (map BS.length pieces)
     one at piece = do
       unsafeUseAsCStringLen piece $ \(from, count) -> writeAt path file at (castPtr from) count
       pure (at + BS.length piece)

@@ -5,7 +5,7 @@
 -- | The first build of a folder: a folder with every kind of table, read
 -- back with the low-level readers record by record; its manifest; the
 -- refusals; the order of the writes of the commit; and a seeded index
--- that finds every key.
+-- that finds every key; and the same index from any count of tasks.
 module Sediment.BuildSpec (spec) where
 
 import Control.Monad (forM, forM_)
@@ -22,7 +22,7 @@ import Sediment.Blocks (RunFile (..), readBlocks)
 import Sediment.Build
 import Sediment.File (bytesFile)
 import Sediment.Folder (withFolder)
-import Sediment.HashIndex (HashIndex (..), HashLayout (..), KeyCut (..), bucketBitsFor, candidates, loadDirectory)
+import Sediment.HashIndex (HashIndex (..), HashLayout (..), KeyCut (..), bucketBitsFor, buildIndex, candidates, directoryBytes, layoutFor, loadDirectory)
 import Sediment.Lock (LockFailure (..))
 import Sediment.Manifest (fileNameText)
 import Sediment.Manifest.Typed (IndexEntry (..), Manifest (..), RunEntry (..), SlotsEntry (..), Tier (..), decodeManifest, namedFiles)
@@ -33,10 +33,10 @@ import Sediment.Slots (readSlots, slotShape)
 import Sediment.Verify (Verified (..), verify)
 import Sediment.Written (runInMemory)
 import System.Directory (createDirectory, doesFileExist, listDirectory, removeFile)
-import System.FilePath ((</>))
+import System.FilePath (takeExtension, (</>))
 import Test.Hspec
 import Test.Hspec.QuickCheck (modifyMaxSuccess, prop)
-import Test.QuickCheck (Positive (..), ioProperty)
+import Test.QuickCheck (Arbitrary (..), Gen, Positive (..), choose, counterexample, elements, forAll, ioProperty, vectorOf, (===))
 
 spec :: Spec
 spec = do
@@ -146,7 +146,7 @@ spec = do
       inputs <- txidInputs temporary
       Right builder <- create folder schema
       writeArrays builder
-      addIndexWith 1000 builder "txids" inputs
+      addIndexWith 1000 builder "txids" 3 4000 inputs
       runAll builder
       commit builder finish `shouldReturn` Left (NotBuilt "plain")
     it "refuses a run that was not ended" $ withFolder $ \folder -> do
@@ -182,7 +182,7 @@ spec = do
           input = temporary </> "short"
       BS.writeFile input (BS.replicate 37 1)
       Right builder <- create folder Schema {arrays = [], slots = [], indexes = [plainSpec], runs = []}
-      addIndex builder "plain" [input]
+      addIndex builder "plain" 2 1000000 [input]
       commit builder bare `shouldReturnLeft` isBadTable "plain"
     it "refuses a commit after a commit" $ withFolder $ \folder -> do
       Right builder <- create folder runOnly
@@ -218,12 +218,106 @@ spec = do
             folder = temporary </> "store"
         BS.writeFile (temporary </> "in") (BS.concat [key <> payloadOf i | (i, key) <- zip [0 ..] padded])
         Right builder <- create folder Schema {arrays = [], slots = [], indexes = [seededSpec], runs = []}
-        addIndexWith (partBytes * 50) builder "names" [temporary </> "in"]
+        addIndexWith (partBytes * 50) builder "names" 3 5000 [temporary </> "in"]
         Right () <- commit builder bare
         Right manifest <- decodeManifest <$> BS.readFile (folder </> "manifest")
         [index] <- pure manifest.indexes
         found <- lookups folder index (Seeded manifest.seed) padded
         pure (found == replicate (length padded) True)
+
+  describe "an index of several tasks" $ do
+    modifyMaxSuccess (const 30) $ do
+      prop "has the bytes that one task writes, for any keys, memory and size of a part" $ \(Tasks tasks) (Room memory) (PartBytes partBytes) seeded -> forAll (someRecords (choose (0, 600))) $ \input -> ioProperty . withFolder $ \temporary -> do
+        -- The two indexes are of one build, so of one seed
+        [one, several] <- indexesOf temporary seeded partBytes [(1, 1000000), (tasks, memory)] input
+        pure (several === one)
+      prop "has the bytes of the index that buildIndex builds, for keys that differ" $ \(Tasks tasks) (Room memory) (PartBytes partBytes) -> forAll (choose (0, 3000)) $ \count -> ioProperty . withFolder $ \temporary -> do
+        let input = [bytesOf (mix i) <> payloadOf (fromIntegral i) | i <- [1 .. count]]
+            layout = layoutFor [] (length input) 4 AsIs
+        [(file, directory)] <- indexesOf temporary False partBytes [(tasks, memory)] input
+        pure $ case buildIndex layout (BS.concat input) of
+          Left why -> counterexample why False
+          Right built -> (file, directory) === (directoryBytes <$> built)
+    it "is empty for no file and for an empty file" $ withFolder $ \temporary -> do
+      BS.writeFile (temporary </> "empty") ""
+      forM_ [[], [temporary </> "empty"]] $ \inputs -> withFolder $ \store -> do
+        Right builder <- create store plainOnly
+        addIndexWith 1000 builder "plain" 4 4000 inputs
+        Right () <- commit builder bare
+        BS.readFile (store </> "plain.0.idx") `shouldReturn` ""
+        fmap (const ()) <$> verify store `shouldReturn` Right ()
+    it "is refused for a cut or a missing file, and leaves no file of a part" $ withFolder $ \temporary -> do
+      let whole = temporary </> "whole"
+          cut = temporary </> "cut"
+      BS.writeFile whole (BS.concat [bytesOf (mix i) <> "ab" | i <- [1 .. 2000]])
+      BS.writeFile cut (BS.replicate 37 1)
+      forM_ [(cut, isBadTable "plain"), (temporary </> "missing", isDriveFailed)] $ \(wrong, expected) -> withFolder $ \store -> do
+        Right builder <- create store plainOnly
+        addIndexWith 1000 builder "plain" 4 4000 [whole, wrong]
+        partFilesOf store `shouldReturn` []
+        commit builder bare `shouldReturnLeft` expected
+    it "leaves no file of a part when it is built" $ withFolder $ \temporary -> do
+      BS.writeFile (temporary </> "in") (BS.concat [bytesOf (mix i) <> "ab" | i <- [1 .. 2000]])
+      withFolder $ \store -> do
+        Right builder <- create store plainOnly
+        addIndexWith 1000 builder "plain" 4 4000 [temporary </> "in"]
+        partFilesOf store `shouldReturn` []
+        commit builder bare `shouldReturn` Right ()
+        fmap (const ()) <$> verify store `shouldReturn` Right ()
+  where
+    plainOnly = Schema {arrays = [], slots = [], indexes = [plainSpec], runs = []}
+    partFilesOf store = filter ((== ".new") . takeExtension) <$> listDirectory store
+    isDriveFailed = \case
+      DriveFailed _ -> True
+      _ -> False
+
+-- | A count of tasks.
+newtype Tasks = Tasks Int
+  deriving stock (Show)
+
+instance Arbitrary Tasks where
+  arbitrary = Tasks <$> choose (1, 9)
+
+-- | The bytes that the tasks share: from less than a record to more than
+-- all of them.
+newtype Room = Room Int
+  deriving stock (Show)
+
+instance Arbitrary Room where
+  arbitrary = Room <$> elements [1, 500, 5000, 50000, 1000000]
+
+-- | The most bytes of a part: from many parts to one.
+newtype PartBytes = PartBytes Int
+  deriving stock (Show)
+
+instance Arbitrary PartBytes where
+  arbitrary = PartBytes <$> elements [1, 1000, 7000, 1000000]
+
+-- | Some thousands of records with a key of 8 bytes and a payload of 4, of
+-- so many different keys: some keys come again and again.
+someRecords :: Gen Word64 -> Gen [ByteString]
+someRecords keys = do
+  count <- choose (0, 3000)
+  chosen <- vectorOf count keys
+  pure [bytesOf (mix key) <> payloadOf i | (i, key) <- zip [0 ..] chosen]
+
+-- | The file and the directory of an index of these records, with keys of 8
+-- bytes and payloads of 4, for each count of tasks and memory, all in one
+-- build. The records come in two files.
+indexesOf :: FilePath -> Bool -> Int -> [(Int, Int)] -> [ByteString] -> IO [(ByteString, ByteString)]
+indexesOf temporary seeded partBytes ways input = do
+  let store = temporary </> "store"
+      named = [("i" <> BC.pack (show i), way) | (i, way) <- zip [0 :: Int ..] ways]
+      (first, second) = splitAt (length input `div` 3) input
+      inputs = [temporary </> "first", temporary </> "second"]
+  mapM_ (\(path, part) -> BS.writeFile path (BS.concat part)) (zip inputs [first, second])
+  Right builder <- create store Schema {arrays = [], slots = [], indexes = [IndexSpec {name, keySize = 8, fingerprint = 2, payload = 4, seeded} | (name, _) <- named], runs = []}
+  forM_ named $ \(name, (tasks, memory)) -> addIndexWith partBytes builder name tasks memory inputs
+  Right () <- commit builder bare
+  Right manifest <- decodeManifest <$> BS.readFile (store </> "manifest")
+  forM named $ \(name, _) -> do
+    [index] <- pure [e | e <- manifest.indexes, e.name == name]
+    (,) <$> BS.readFile (store </> fileNameText index.file) <*> BS.readFile (store </> fileNameText index.directory)
 
 -- | Every file of a folder with its bytes.
 contentsOf :: FilePath -> IO [(FilePath, ByteString)]
@@ -344,15 +438,15 @@ runAll builder = do
   end
 
 -- | Every table built: the txids in parts of 1,000 bytes, the plain
--- index in memory.
+-- index in one part.
 buildAll :: FilePath -> [FilePath] -> IO Builder
 buildAll folder inputs = do
   Right builder <- create folder schema
   writeArrays builder
-  addIndexWith 1000 builder "txids" inputs
+  addIndexWith 1000 builder "txids" 3 4000 inputs
   plainInput <- pure (folder </> ".." </> "plain-input")
   BS.writeFile plainInput (BS.concat [key <> BS.drop 2 (payloadOf i) | (i, key) <- zip [0 ..] plainKeys])
-  addIndex builder "plain" [plainInput]
+  addIndex builder "plain" 2 1000000 [plainInput]
   runAll builder
   pure builder
 
