@@ -10,7 +10,7 @@
 -- Stability   : experimental
 -- Portability : POSIX
 --
--- The manifest of a sediment folder as a value, in version 3 of the
+-- The manifest of a sediment folder as a value, in version 4 of the
 -- format, on the line codec of "Sediment.Manifest". It names every file
 -- of the folder with the counts of its records, and the one step that the
 -- files end at. Its rename is the one commit of a fold or a join.
@@ -18,7 +18,7 @@
 -- == The format
 --
 -- @
--- sediment-manifest 3
+-- sediment-manifest 4
 -- generation 412
 -- seed 6f1c0a…                     16 bytes, 32 digits of lower-case hex
 -- keep 100
@@ -27,7 +27,7 @@
 -- slots spenders spenders.slt 8 stamp 4 4038492113 bound 1488907589
 -- index txids base txids.397.idx txids.397.dir 23 2 4 1468167077 91b1c4e80d2f7a36 0c5de2a9b8147f63 seeded
 -- index txids recent txids.412.idx txids.412.dir 17 2 4 20740512 5e0fd1427c9b3a88 d3a6470be19c25f4 seeded
--- run addresses base addresses.397.run addresses.397.keys 16 104000000000 7af3082c5de1946b 28c9b7f0461ea3d5
+-- run addresses base addresses.397.run addresses.397.keys 16 104000000000 7af3082c5de1946b 28c9b7f0461ea3d5 zstd
 -- tag store-version 35
 -- end
 -- @
@@ -40,12 +40,19 @@
 -- * @array NAME FILE RECORD-SIZE COUNT@
 -- * @slots NAME FILE RECORD-SIZE stamp STAMP-SIZE COUNT bound BOUND@
 -- * @index NAME TIER INDEX-FILE DIRECTORY-FILE BUCKET-BITS FINGERPRINT PAYLOAD COUNT INDEX-CHECKSUM DIRECTORY-CHECKSUM [seeded]@
--- * @run NAME TIER FILE KEYS-FILE KEY-SIZE COUNT CHECKSUM KEYS-CHECKSUM@
+-- * @run NAME TIER FILE KEYS-FILE KEY-SIZE COUNT CHECKSUM KEYS-CHECKSUM [zstd]@: the
+--   count is the bytes of the file
 -- * @tag KEY VALUE@
 --
 -- A checksum is that of a file which is never changed once written
 -- ("Sediment.Checksum"), in 16 digits of lower-case hex. Arrays and slots
 -- have none: a fold adds to them in place.
+--
+-- A run whose blocks are compressed has the last word @zstd@
+-- ("Sediment.Blocks"). Version 3 is the same format without that word: its
+-- runs are not compressed. It is read, never written, so a folder of
+-- version 3 opens, and its next fold or join makes it one of version 4,
+-- which a program that knows version 3 alone refuses.
 --
 -- A tier is @base@ or @recent@. A name is made of ASCII letters, digits,
 -- @-@ and @_@; a file name is one of "Sediment.Manifest" ('fileName'); a
@@ -55,13 +62,13 @@
 -- reads back as the same value.
 --
 -- A manifest is refused when it has no @end@ or no @generation@, @seed@
--- or @keep@ line; when it has a label that version 3 does not know, a
+-- or @keep@ line; when it has a label that the format does not have, a
 -- line twice that may be there once, or a name twice (arrays and slots
 -- by name, indexes and runs by name and tier, tags by key); when a number
 -- is not in decimal digits or is out of its range; when the two tiers of
 -- an index differ in payload or seeded flag (their buckets and
 -- fingerprints may differ: each tier has those of its size); and when it
--- is another version ('OtherVersion').
+-- is of a version that is neither 3 nor 4 ('OtherVersion').
 module Sediment.Manifest.Typed
   ( -- * The manifest
     Manifest (..),
@@ -70,6 +77,7 @@ module Sediment.Manifest.Typed
     IndexEntry (..),
     RunEntry (..),
     Tier (..),
+    Form (..),
 
     -- * The format
     formatName,
@@ -163,7 +171,8 @@ data IndexEntry = IndexEntry
   deriving (Eq, Show)
 
 -- | A sorted run of a tier: its file, the file of its first keys, their
--- checksums, and the size of its keys.
+-- checksums, the size of its keys, and how its blocks are written. The
+-- count is the bytes of the file.
 data RunEntry = RunEntry
   { name :: !ByteString,
     tier :: !Tier,
@@ -172,20 +181,30 @@ data RunEntry = RunEntry
     keySize :: !Int,
     count :: !Word64,
     checksum :: !Checksum,
-    keysChecksum :: !Checksum
+    keysChecksum :: !Checksum,
+    form :: !Form
   }
   deriving (Eq, Show)
+
+-- | How the blocks of a run are written: as they are, in folders of
+-- before, or each compressed with zstd.
+data Form = Plain | Zstd
+  deriving (Eq, Show, Enum, Bounded)
 
 -- | The name of the format: the first word of a manifest.
 formatName :: ByteString
 formatName = "sediment-manifest"
 
--- | The version of the format that 'encodeManifest' writes and
--- 'decodeManifest' reads: the second word of a manifest. A manifest of
--- any other version is refused with 'OtherVersion', so a caller that
--- compares the two can tell an older folder from a newer one.
+-- | The version of the format that 'encodeManifest' writes: the second
+-- word of a manifest. 'decodeManifest' reads it and version 3. A
+-- manifest of any other version is refused with 'OtherVersion', so a
+-- caller that compares the two can tell an older folder from a newer one.
 formatVersion :: Int
-formatVersion = 3
+formatVersion = 4
+
+-- | The version before, whose runs are all 'Plain'.
+plainVersion :: Int
+plainVersion = 3
 
 -- | Every file that the manifest names, in the order of its lines.
 namedFiles :: Manifest -> [FileName]
@@ -246,6 +265,7 @@ linesOf manifest =
            checksumHex entry.checksum,
            checksumHex entry.keysChecksum
          ]
+           <> ["zstd" | entry.form == Zstd]
        | entry <- manifest.runs
        ]
     <> [["tag", key, value] | (key, value) <- manifest.tags]
@@ -321,8 +341,14 @@ twice kind words' = case [dup | dup : _ : _ <- group (sort words')] of
 -- for another version, 'Malformed' with the reason otherwise).
 decodeManifest :: ByteString -> Either LinesFailure Manifest
 decodeManifest bytes = do
-  values <- decodeLines formatName formatVersion bytes
-  either (Left . Malformed) Right (fromLines values)
+  (version, values) <- case decodeLines formatName formatVersion bytes of
+    Left (OtherVersion other) | other == plainVersion -> (plainVersion,) <$> decodeLines formatName plainVersion bytes
+    decoded -> (formatVersion,) <$> decoded
+  either (Left . Malformed) Right $ do
+    manifest <- fromLines values
+    unless (version == formatVersion || all (\entry -> entry.form == Plain) manifest.runs) $
+      Left "the manifest has a compressed run, which its version does not have"
+    pure manifest
 
 -- | The labels that may be there once, and those that may repeat.
 onceLabels, repeatLabels :: [ByteString]
@@ -392,7 +418,20 @@ indexOf _ = Nothing
 
 -- | The run line.
 runOf :: [ByteString] -> Maybe RunEntry
-runOf [name, tier, file, keys, size, count, checksum, keysChecksum] = RunEntry name <$> tierOf tier <*> file' file <*> file' keys <*> number size <*> number count <*> checksumFromHex checksum <*> checksumFromHex keysChecksum
+runOf (name : tier : file : keys : size : count : checksum : keysChecksum : rest) = do
+  form <- case rest of
+    [] -> Just Plain
+    ["zstd"] -> Just Zstd
+    _ -> Nothing
+  RunEntry name
+    <$> tierOf tier
+    <*> file' file
+    <*> file' keys
+    <*> number size
+    <*> number count
+    <*> checksumFromHex checksum
+    <*> checksumFromHex keysChecksum
+    <*> pure form
 runOf _ = Nothing
 
 -- | The tag line.

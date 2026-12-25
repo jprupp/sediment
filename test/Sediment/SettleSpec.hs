@@ -33,14 +33,22 @@ import Data.Maybe (isJust, listToMaybe)
 import Data.Word (Word64, Word8)
 import GHC.Conc (BlockReason (..), ThreadStatus (..), threadStatus)
 import Sediment.Backoff (waitFor)
+import Sediment.Blocks (readBlocks)
 import Sediment.Drive (removeIfThere)
-import Sediment.File (File (..))
 import Sediment.Folder (withFolder)
 import Sediment.Handle
 import Sediment.HandleSpec hiding (spec)
-import Sediment.Manifest (fileNameText)
-import Sediment.Manifest.Typed (IndexEntry (..), Manifest (..), RunEntry (..), Tier (..), decodeManifest)
-import Sediment.Run (keysEnd)
+import Sediment.Manifest (fileNameText, versionOf)
+import Sediment.Manifest.Typed
+  ( Form (..),
+    IndexEntry (..),
+    Manifest (..),
+    RunEntry (..),
+    Tier (..),
+    decodeManifest,
+    formatName,
+  )
+import Sediment.Run (keysBlockCount)
 import Sediment.RunRecord (runRecordAt)
 import Sediment.Schema
 import Sediment.Seeded (seedFromBytes)
@@ -111,7 +119,15 @@ spec = do
         mapM_ (pushed sediment >=> release) (drop 7 steps)
         -- The fills are written, in slots of the files too, then the
         -- first run tier fails
-        let failing = Drive {perform = \effect action -> if any (".run" `isSuffixOf`) (writes effect) then throwIO (userError "a failed write") else action, partSize = 64}
+        let failing =
+              Drive
+                { perform =
+                    \effect action ->
+                      if any (".run" `isSuffixOf`) (writes effect)
+                        then throwIO (userError "a failed write")
+                        else action,
+                  pieceBytes = 64
+                }
         maintainWith failing sediment >>= \case
           Left (FoldFailure _) -> pure ()
           other -> expectationFailure ("a failed fold: " <> show other)
@@ -129,7 +145,7 @@ spec = do
               { perform = \effect action -> case effect of
                   Renames from to | to == folder </> "manifest" -> renameFile from to >> throwIO Crash
                   _ -> action,
-                partSize = 64
+                pieceBytes = 64
               }
       sediment <- open folder schema options >>= either (fail . show) pure
       mapM_ (pushed sediment >=> release) (take 7 steps)
@@ -280,8 +296,8 @@ spec = do
   describe "a join (test 4)" $ do
     modifyMaxSuccess (const 10) $
       prop "gives each key its values combined, drops the keys gone, and reads the same" $
-        forAll ((,) <$> genContents <*> elements [1, 24, 1024 * 1024]) $ \(contents, partSize) ->
-          ioProperty (withFolder (\folder -> joins folder contents partSize))
+        forAll ((,) <$> genContents <*> elements [1, 24, 1024 * 1024]) $ \(contents, pieceBytes) ->
+          ioProperty (withFolder (\folder -> joins folder contents pieceBytes))
     it "drops a key that a recent tier deletes" $ withFolder $ \folder -> do
       let contents =
             emptyContents
@@ -300,6 +316,39 @@ spec = do
           baseRecords view "acts" `shouldReturn` [("\0\1", "Sz")]
           find view (tablesOf sediment).last "\0\0" `shouldReturn` Nothing
           find view (tablesOf sediment).acts "\0\1" `shouldReturn` Just "Sz"
+
+  describe "a folder of version 3, whose runs are plain" $
+    it "opens, folds and joins into compressed runs of version 4, and reads the same" $
+      withFolder $ \folder -> do
+        let steps = take 7 (fixedSteps 0)
+            -- Two tiers of many blocks, whose keys no step has
+            records from =
+              [ (BS.pack [high, low], BS.replicate 90 low)
+              | high <- [100 .. 109],
+                low <- [from, from + 3 .. 200]
+              ]
+            contents = emptyContents {runRecords = Map.fromList [("last", [records 0, records 1])], runForm = Plain}
+            written = do
+              bytes <- BS.readFile (folder </> "manifest")
+              manifest <- either (fail . show) pure (decodeManifest bytes)
+              pure (versionOf formatName bytes, [(run.name, run.tier, run.form) | run <- manifest.runs])
+            readsAll sediment = readsAre sediment Model {files = contents, steps}
+        seed <- maybe (fail "seed") pure (seedFromBytes (BS.replicate 16 7))
+        _ <- writeFolder folder schema options.keep seed contents
+        written `shouldReturn` (Just 3, [("last", Base, Plain), ("last", Recent, Plain), ("acts", Base, Plain)])
+        withOpen folder schema options $ \sediment -> do
+          mapM_ (pushed sediment >=> release) steps
+          readsAll sediment
+          maintain sediment `shouldReturn` Right (Folded 2)
+          readsAll sediment
+        -- The base is as it was, until a join
+        fmap (take 2) <$> written `shouldReturn` (Just 4, [("last", Base, Plain), ("last", Recent, Zstd)])
+        withOpen folder schema options {joinAbove = 0} $ \sediment -> do
+          mapM_ (pushed sediment >=> release) (drop 2 steps)
+          _ <- untilIdle (maintain sediment)
+          readsAll sediment
+        fmap (take 1) <$> written `shouldReturn` (Just 4, [("last", Base, Zstd)])
+        verify folder >>= (`shouldSatisfy` either (const False) (const True))
 
   describe "reads while the folder changes" $
     modifyMaxSuccess (const 5) $
@@ -583,7 +632,7 @@ gated = do
         first <- tryPutMVar entered ()
         when first (readMVar gate)
         action
-  pure (Drive {perform, partSize = 64}, entered, gate)
+  pure (Drive {perform, pieceBytes = 64}, entered, gate)
 
 -- | Whether a thread waits on an MVar, once it waits or has ended.
 waitsOnMVar :: ThreadId -> IO Bool
@@ -646,7 +695,7 @@ crasher at = do
               else writeIORef dirty (Map.delete to files)
           Removes _ -> pure ()
         action
-  pure Crasher {drive = Drive {perform, partSize = 24}, done, dirty}
+  pure Crasher {drive = Drive {perform, pieceBytes = 24}, done, dirty}
 
 -- | A loss of power: each file written and not synced holds what it held
 -- before.
@@ -735,11 +784,11 @@ crashAt folder loss at before' after' = do
 -- the keys gone; each index one tier of all its entries; and the reads
 -- are those of the contents.
 joins :: FilePath -> Contents -> Int -> IO Property
-joins folder contents partSize = do
+joins folder contents pieceBytes = do
   seed <- maybe (fail "seed") pure (seedFromBytes (BS.replicate 16 7))
   _ <- writeFolder folder schema options.keep seed contents
   withOpen folder schema options {joinAbove = 0} $ \sediment -> do
-    done <- untilIdle (maintainWith Drive {perform = \_ action -> action, partSize} sediment)
+    done <- untilIdle (maintainWith Drive {perform = \_ action -> action, pieceBytes} sediment)
     withCurrent sediment $ \view -> do
       seen <- observe sediment view
       runs <- forM ["last", "acts"] $ \name -> do
@@ -754,7 +803,7 @@ joins folder contents partSize = do
         let entries = [e | e <- view.opened.manifest.runs, e.name == name]
         pure
           [ "the run " <> show name <> ": " <> show found <> ", not " <> show wanted
-          | found /= wanted || (joined && map (\e -> e.tier) entries /= [Base])
+          | found /= wanted || (joined && map (\e -> (e.tier, e.form)) entries /= [(Base, Zstd)])
           ]
       let indexTiers = Map.findWithDefault [] "ids" contents.indexEntries
           indexes = [(e.tier, e.count) | e <- view.opened.manifest.indexes]
@@ -781,8 +830,7 @@ combinedRecords name records =
 baseRecords :: View -> Name -> IO [(ByteString, ByteString)]
 baseRecords view name = case Map.findWithDefault [] name view.opened.runs of
   base : _ -> do
-    let size = keysEnd base.keys
-    bytes <- if size == 0 then pure BS.empty else base.file.range 0 size
+    bytes <- readBlocks base 0 (keysBlockCount base.keys)
     either fail pure (decode bytes 0)
   [] -> fail ("no tier of " <> show name)
   where

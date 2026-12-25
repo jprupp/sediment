@@ -100,14 +100,25 @@ import Data.Map.Strict qualified as Map
 import Data.Vector qualified as V
 import Data.Vector.Unboxed qualified as VU
 import Data.Word (Word64)
+import Sediment.Blocks (closeBlockWriter, openBlockWriter, writeBlockRecord)
 import Sediment.Checksum (Checksum, sumsOf)
 import Sediment.Drive (removeIfThere, syncFolder, syncTogether, writeDurably)
 import Sediment.HashIndex (Directory, HashLayout (..), KeyCut (..), buildIndex, buildPart, directoryBytes, directoryOf, layoutFor, recordOf)
 import Sediment.Lock (LockFailure, releaseLock, takeLock)
 import Sediment.Manifest (FileName, fileNameText)
-import Sediment.Manifest.Typed (ArrayEntry (..), IndexEntry (..), Manifest (..), RunEntry (..), SlotsEntry (..), Tier (..), encodeManifest, namedFiles)
+import Sediment.Manifest.Typed
+  ( ArrayEntry (..),
+    Form (..),
+    IndexEntry (..),
+    Manifest (..),
+    RunEntry (..),
+    SlotsEntry (..),
+    Tier (..),
+    encodeManifest,
+    namedFiles,
+  )
 import Sediment.Names (arrayFile, indexFiles, isOurs, lockName, manifestName, runFiles, slotsFile, tablesOf)
-import Sediment.Run (closeRunWriter, keysEnd, openRunWriter, storedKeys, writeRecord)
+import Sediment.Run (keysEnd, storedKeys)
 import Sediment.RunRecord (runRecord)
 import Sediment.Schema
 import Sediment.Seeded (Seed, newSeed)
@@ -287,7 +298,9 @@ failed builder failure = modifyMVar_ builder.state (\state -> pure state {failur
 -- of the key size of the run, and each value must have a byte: a base
 -- tier keeps no deletion. The records go from one thread. A record that
 -- is refused is noted, the records after it are not taken, and 'commit'
--- gives the reason. Ending the run closes its file and writes its table
+-- gives the reason. The records are gathered to 4 MiB, then compressed on
+-- every core of the program and written ("Sediment.Blocks"). Ending the
+-- run closes its file and writes its table
 -- of first keys, then reads both back once for their checksums; a second
 -- end does nothing.
 addRun :: Builder -> Name -> IO (ByteString -> ByteString -> IO (), IO ())
@@ -308,7 +321,7 @@ addRun builder name = case [spec | spec <- builder.schema.runs, spec.name == nam
     ignored = (\_ _ -> pure (), pure ())
     begin :: RunSpec -> FilePath -> FilePath -> IO (ByteString -> ByteString -> IO (), IO ())
     begin spec path keysPath = do
-      writer <- openRunWriter path spec.keySize
+      writer <- openBlockWriter path spec.keySize
       -- The key before, the first refusal, and whether the run ended
       lastKey <- newIORef Nothing
       refusal <- newIORef Nothing
@@ -325,18 +338,17 @@ addRun builder name = case [spec | spec <- builder.schema.runs, spec.name == nam
                   | maybe False (key <=) before -> refuse ("the key " <> show key <> " is not above the key before it")
                   | otherwise -> do
                       writeIORef lastKey (Just (BS.copy key))
-                      writeRecord writer (runRecord key value)
+                      writeBlockRecord writer (runRecord key value)
           end =
             readIORef ended >>= \case
               True -> pure ()
               False -> do
                 writeIORef ended True
-                table <- closeRunWriter writer
+                keys <- closeBlockWriter writer
                 why <- readIORef refusal
-                case (why, table) of
-                  (Just reason, _) -> failed builder (BadTable name reason)
-                  (Nothing, Left reason) -> failed builder (BadTable name reason)
-                  (Nothing, Right keys) ->
+                case why of
+                  Just reason -> failed builder (BadTable name reason)
+                  Nothing ->
                     try @IOException (BS.writeFile keysPath (storedKeys keys) >> sumsOf path keysPath) >>= \case
                       Left e -> failed builder (DriveFailed (show e))
                       Right sums -> modifyMVar_ builder.state (\state -> pure state {runsBegun = Map.insert name (Just (fromIntegral (keysEnd keys), sums)) state.runsBegun})
@@ -556,7 +568,18 @@ commitWith syncs builder finish = do
       runs <- forM schema.runs $ \spec -> case Map.lookup spec.name state.runsBegun of
         Just (Just (bytes, (checksum, keysChecksum))) -> do
           (file, keys) <- named (runFiles spec.name 0)
-          pure RunEntry {name = spec.name, tier = Base, file, keys, keySize = spec.keySize, count = bytes, checksum, keysChecksum}
+          pure
+            RunEntry
+              { name = spec.name,
+                tier = Base,
+                file,
+                keys,
+                keySize = spec.keySize,
+                count = bytes,
+                checksum,
+                keysChecksum,
+                form = Zstd
+              }
         Just Nothing -> Left (BadTable spec.name "the run was not ended")
         Nothing -> Left (NotBuilt spec.name)
       pure

@@ -30,16 +30,30 @@ spec = do
       decodeManifest designText `shouldBe` Right designManifest
     it "reads the lines of the single labels after the others" $ do
       let body = init (drop 1 (BC.lines designText))
-      decodeManifest (BC.unlines (["sediment-manifest 3"] <> drop 4 body <> take 4 body <> ["end"])) `shouldBe` Right designManifest
+      decodeManifest (BC.unlines (["sediment-manifest 4"] <> drop 4 body <> take 4 body <> ["end"]))
+        `shouldBe` Right designManifest
     it "reads a manifest with no step, no arrays and no tags" $
-      decodeManifest (BC.unlines ["sediment-manifest 3", "generation 0", "seed " <> seedText, "keep 100", "end"])
+      decodeManifest (BC.unlines ["sediment-manifest 4", "generation 0", "seed " <> seedText, "keep 100", "end"])
         `shouldBe` Right (Manifest {generation = 0, seed = theSeed, keep = 100, step = Nothing, arrays = [], slots = [], indexes = [], runs = [], tags = []})
     it "refuses a manifest with no end" $ do
       decodeManifest (BS.take (BS.length designText - 4) designText) `shouldBe` Left (Malformed "the manifest is cut short")
       decodeManifest (BS.dropEnd 1 designText) `shouldBe` Left (Malformed "the manifest is cut short")
     it "refuses another version, with its version" $ do
-      decodeManifest (replaceFirst "sediment-manifest 3" "sediment-manifest 1" designText) `shouldBe` Left (OtherVersion 1)
-      decodeManifest (replaceFirst "sediment-manifest 3" "sediment-manifest 2" designText) `shouldBe` Left (OtherVersion 2)
+      decodeManifest (replaceFirst "sediment-manifest 4" "sediment-manifest 1" designText)
+        `shouldBe` Left (OtherVersion 1)
+      decodeManifest (replaceFirst "sediment-manifest 4" "sediment-manifest 2" designText)
+        `shouldBe` Left (OtherVersion 2)
+    it "refuses the version after, with its version" $
+      decodeManifest (replaceFirst "sediment-manifest 4" "sediment-manifest 5" designText)
+        `shouldBe` Left (OtherVersion 5)
+    it "reads a manifest of version 3, whose runs are plain" $ do
+      let plain = designManifest {runs = [run {form = Plain} | run <- designManifest.runs]}
+      (decodeManifest . replaceFirst "sediment-manifest 4" "sediment-manifest 3" <$> encodeManifest plain)
+        `shouldBe` Right (Right plain)
+    it "refuses a compressed run in a manifest of version 3" $
+      decodeManifest (replaceFirst "sediment-manifest 4" "sediment-manifest 3" designText) `shouldSatisfy` isLeft
+    it "refuses a last word of a run line that is not zstd" $
+      decodeManifest (replaceFirst "1616161616161616 zstd" "1616161616161616 lz4" designText) `shouldSatisfy` isLeft
     it "refuses a version 2 manifest, whose lines hold no checksums" $
       decodeManifest (BC.unlines (["sediment-manifest 2"] <> filter (not . BC.isPrefixOf "end") (drop 1 (BC.lines designText)) <> ["end"]))
         `shouldBe` Left (OtherVersion 2)
@@ -64,8 +78,8 @@ spec = do
     it "reads the checksums of the example into the entries" $
       fmap (map (.checksum) . (.indexes)) (decodeManifest designText) `shouldBe` Right [Checksum 0x1111111111111111, Checksum 0x1313131313131313]
     it "refuses another format" $
-      decodeManifest (replaceFirst "sediment-manifest 3" "indexer 3" designText) `shouldSatisfy` isLeft
-    it "refuses a label that version 3 does not know" $
+      decodeManifest (replaceFirst "sediment-manifest 4" "indexer 4" designText) `shouldSatisfy` isLeft
+    it "refuses a label that the format does not have" $
       decodeManifest (replaceFirst "keep 100" "keep 100\nmystery 1" designText) `shouldBe` Left (Malformed "the manifest has a line that this version does not know: mystery")
     it "refuses a line that may be there once, twice" $ do
       decodeManifest (replaceFirst "keep 100" "keep 100\nkeep 100" designText) `shouldBe` Left (Malformed "the manifest has two lines keep")
@@ -199,9 +213,39 @@ designManifest =
           IndexEntry {name = "txids", tier = Recent, file = named "txids.412.idx", directory = named "txids.412.dir", bucketBits = 17, fingerprint = 2, payload = 4, count = 20740512, checksum = Checksum 0x1313131313131313, directoryChecksum = Checksum 0x1414141414141414, seeded = True}
         ],
       runs =
-        [ RunEntry {name = "addresses", tier = Base, file = named "addresses.397.run", keys = named "addresses.397.keys", keySize = 16, count = 104000000000, checksum = Checksum 0x1515151515151515, keysChecksum = Checksum 0x1616161616161616},
-          RunEntry {name = "addresses", tier = Recent, file = named "addresses.412.run", keys = named "addresses.412.keys", keySize = 16, count = 80112997, checksum = Checksum 0x1717171717171717, keysChecksum = Checksum 0x1818181818181818},
-          RunEntry {name = "coins", tier = Base, file = named "coins.397.run", keys = named "coins.397.keys", keySize = 20, count = 5000000000, checksum = Checksum 0x1919191919191919, keysChecksum = Checksum 0x1a1a1a1a1a1a1a1a}
+        [ RunEntry
+            { name = "addresses",
+              tier = Base,
+              file = named "addresses.397.run",
+              keys = named "addresses.397.keys",
+              keySize = 16,
+              count = 104000000000,
+              checksum = Checksum 0x1515151515151515,
+              keysChecksum = Checksum 0x1616161616161616,
+              form = Zstd
+            },
+          RunEntry
+            { name = "addresses",
+              tier = Recent,
+              file = named "addresses.412.run",
+              keys = named "addresses.412.keys",
+              keySize = 16,
+              count = 80112997,
+              checksum = Checksum 0x1717171717171717,
+              keysChecksum = Checksum 0x1818181818181818,
+              form = Zstd
+            },
+          RunEntry
+            { name = "coins",
+              tier = Base,
+              file = named "coins.397.run",
+              keys = named "coins.397.keys",
+              keySize = 20,
+              count = 5000000000,
+              checksum = Checksum 0x1919191919191919,
+              keysChecksum = Checksum 0x1a1a1a1a1a1a1a1a,
+              form = Plain
+            }
         ],
       tags = [("store-version", "35"), ("left-for-good", "4123")]
     }
@@ -210,7 +254,7 @@ designManifest =
 designText :: ByteString
 designText =
   BC.unlines
-    [ "sediment-manifest 3",
+    [ "sediment-manifest 4",
       "generation 412",
       "seed " <> seedText,
       "keep 100",
@@ -221,8 +265,8 @@ designText =
       "slots spenders spenders.slt 8 stamp 4 4038492113 bound 1488907589",
       "index txids base txids.397.idx txids.397.dir 23 2 4 1468167077 1111111111111111 1212121212121212 seeded",
       "index txids recent txids.412.idx txids.412.dir 17 2 4 20740512 1313131313131313 1414141414141414 seeded",
-      "run addresses base addresses.397.run addresses.397.keys 16 104000000000 1515151515151515 1616161616161616",
-      "run addresses recent addresses.412.run addresses.412.keys 16 80112997 1717171717171717 1818181818181818",
+      "run addresses base addresses.397.run addresses.397.keys 16 104000000000 1515151515151515 1616161616161616 zstd",
+      "run addresses recent addresses.412.run addresses.412.keys 16 80112997 1717171717171717 1818181818181818 zstd",
       "run coins base coins.397.run coins.397.keys 20 5000000000 1919191919191919 1a1a1a1a1a1a1a1a",
       "tag store-version 35",
       "tag left-for-good 4123",
@@ -262,7 +306,18 @@ instance Arbitrary Valid where
           . mapM
             ( \name -> do
                 tiers <- sublistOf [Base, Recent]
-                mapM (\tier -> RunEntry name tier <$> aFile <*> aFile <*> chooseInt (1, 64) <*> arbitrary <*> aChecksum <*> aChecksum) tiers
+                mapM
+                  ( \tier ->
+                      RunEntry name tier
+                        <$> aFile
+                        <*> aFile
+                        <*> chooseInt (1, 64)
+                        <*> arbitrary
+                        <*> aChecksum
+                        <*> aChecksum
+                        <*> chooseEnum (minBound, maxBound)
+                  )
+                  tiers
             )
     tagKeys <- distinctWords
     tags <- mapM (\key -> (,) key <$> aWord) tagKeys

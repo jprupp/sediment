@@ -85,6 +85,7 @@
 module Sediment.Run
   ( -- * The table of first keys
     FirstKeys,
+    keySizeOf,
     blockSize,
     keysBlockCount,
     keysEnd,
@@ -96,6 +97,12 @@ module Sediment.Run
     firstKeys,
     fixedKeys,
     concatKeys,
+
+    -- * A table from its entries
+    Entries,
+    noEntries,
+    addEntry,
+    entriesTable,
 
     -- * A table built part by part
     Seam (..),
@@ -129,13 +136,17 @@ module Sediment.Run
     -- * Finding the block of a key
     Span (..),
     blockOf,
+    blockNumber,
     blockFrom,
+    blocksBelow,
+    spanOf,
     blocksAt,
     bytesBelow,
     recordsBelow,
 
     -- * A file read in parts
     cutsOf,
+    pieceKeys,
   )
 where
 
@@ -177,6 +188,10 @@ data FirstKeys = FirstKeys
     end :: !Int
   }
   deriving (Eq, Show)
+
+-- | The size of a key of the file of a table, in bytes.
+keySizeOf :: FirstKeys -> Int
+keySizeOf keys = keys.keySize
 
 -- | How many blocks a file has.
 keysBlockCount :: FirstKeys -> Int
@@ -222,13 +237,8 @@ data Filling = Filling
     -- | The key of the last record, in memory of its own. Empty before
     -- the first record.
     lastKey :: !ByteString,
-    -- | The entries so far, 1,024 in each string, last first. A list of
-    -- the entries one by one would take 100 bytes for each of the 12
-    -- million blocks of the address file.
-    packs :: ![ByteString],
-    -- | the entries since the last pack, and their count
-    loose :: !Builder,
-    looseCount :: !Int,
+    -- | the entries of the blocks so far
+    entries :: !Entries,
     -- | the first record that was refused, if one was
     refused :: !(Maybe String)
   }
@@ -236,7 +246,15 @@ data Filling = Filling
 -- | No record yet, of a file with keys of this size.
 noRecords :: Int -> Filling
 noRecords keySize =
-  Filling {keySize, written = 0, blockStart = 0, keyStart = 0, lastKey = BS.empty, packs = [], loose = mempty, looseCount = 0, refused = Nothing}
+  Filling
+    { keySize,
+      written = 0,
+      blockStart = 0,
+      keyStart = 0,
+      lastKey = BS.empty,
+      entries = noEntries,
+      refused = Nothing
+    }
 
 -- | One more record, from its key and its size in bytes.
 --
@@ -269,20 +287,46 @@ addRecord key size filling
     -- The record is the first of its key
     newKey :: Filling -> Filling
     newKey f = f {written = end, keyStart = filling.written, lastKey = BS.copy key}
-    -- An entry for a block that starts at this offset, with a record of
-    -- this key, copied: the builder would hold the bytes that it is cut
-    -- from, a whole part of a file
+    -- A block starts at this offset, with a record of this key
     startBlock :: Int -> Filling
-    startBlock at = let !own = BS.copy key in pack filling {blockStart = at, loose = filling.loose <> entry own at, looseCount = filling.looseCount + 1}
+    startBlock at = filling {blockStart = at, entries = addEntry key at filling.entries}
 
--- | Packs the loose entries when there are enough of them.
--- The pack is made at once: until then its entries hold the copies of
--- their keys, and each small copy keeps a whole 4 KiB block of pinned
--- memory, which is about a byte for each byte of the file.
-pack :: Filling -> Filling
-pack filling
-  | filling.looseCount < packed = filling
-  | otherwise = let !done = run filling.loose in filling {packs = done : filling.packs, loose = mempty, looseCount = 0}
+-- | The entries of a table that is being built.
+data Entries = Entries
+  { -- | The entries so far, 1,024 in each string, last first. A list of
+    -- the entries one by one would take 100 bytes for each of the 12
+    -- million blocks of the address file.
+    packs :: ![ByteString],
+    -- | the entries since the last pack, and their count
+    loose :: !Builder,
+    looseCount :: !Int
+  }
+
+-- | No entry yet.
+noEntries :: Entries
+noEntries = Entries {packs = [], loose = mempty, looseCount = 0}
+
+-- | One more entry: the first key of the next block of the file, and the
+-- offset of the block. The key is copied: the builder would hold the
+-- bytes that it is cut from, a whole part of a file.
+--
+-- A pack is made at once when there are enough entries: until then they
+-- hold the copies of their keys, and each small copy keeps a whole 4 KiB
+-- block of pinned memory, which is about a byte for each byte of the file.
+addEntry :: ByteString -> Int -> Entries -> Entries
+addEntry key offset entries
+  | entries.looseCount + 1 < packed = entries {loose, looseCount = entries.looseCount + 1}
+  | otherwise = let !done = run loose in Entries {packs = done : entries.packs, loose = mempty, looseCount = 0}
+  where
+    !own = BS.copy key
+    loose = entries.loose <> entry own offset
+
+-- | The table of these entries, for keys of a size and a file of so many
+-- bytes. That the keys and the offsets rise is not checked.
+entriesTable :: Int -> Entries -> Int -> Either String FirstKeys
+entriesTable keySize entries end = do
+  checkEnd end
+  pure FirstKeys {keySize, entries = BS.concat (reverse (run entries.loose : entries.packs)), end}
 
 -- | How many entries a pack has.
 packed :: Int
@@ -297,9 +341,7 @@ run = BL.toStrict . toLazyByteString
 firstKeys :: Filling -> Either String FirstKeys
 firstKeys filling = case filling.refused of
   Just why -> Left why
-  Nothing -> do
-    checkEnd filling.written
-    pure FirstKeys {keySize = filling.keySize, entries = BS.concat (reverse (run filling.loose : filling.packs)), end = filling.written}
+  Nothing -> entriesTable filling.keySize filling.entries filling.written
 
 -- | Refuses the size of a file whose offsets do not fit in an entry.
 checkEnd :: Int -> Either String ()
@@ -668,11 +710,18 @@ data Span = Span
 -- A block has 'blockSize' bytes at most, unless its first key alone has
 -- more: see the head of the module.
 blockOf :: FirstKeys -> ByteString -> Maybe Span
-blockOf keys key
+blockOf keys key = case blockNumber keys key of
+  Nothing -> Nothing
+  Just block -> Just $! spanOf keys block (block + 1)
+
+-- | The number, from 0, of the block that 'blockOf' gives.
+blockNumber :: FirstKeys -> ByteString -> Maybe Int
+blockNumber keys key
   | block < 0 = Nothing
-  | otherwise = Just $! spanOf keys block (block + 1)
+  | otherwise = Just block
   where
     block = lastNotAbove keys key
+{-# INLINE blockNumber #-}
 
 -- | The number of the block where the records from a key up start: the
 -- block of the key ('blockOf'), or the first one for a key below the
@@ -681,6 +730,12 @@ blockOf keys key
 -- the first record that is not.
 blockFrom :: FirstKeys -> ByteString -> Int
 blockFrom keys key = max 0 (lastNotAbove keys key)
+
+-- | How many blocks have a first key below a key: no block from this
+-- number on has a record below the key.
+blocksBelow :: FirstKeys -> ByteString -> Int
+blocksBelow keys key =
+  firstRecordWhere (/= LT) keys.keySize keys.entries (* entrySize keys.keySize) (soughtKey key) 0 (keysBlockCount keys)
 
 -- | So many blocks one after the other, from the one of a number, for a
 -- read of them all at once, with the number of the block after them:
@@ -707,6 +762,7 @@ lastNotAbove keys key =
   firstRecordWhere (== GT) keys.keySize keys.entries (* entrySize keys.keySize) (soughtKey key) 0 (keysBlockCount keys) - 1
 
 -- | Where the blocks from one number to before another are in the file.
+-- The file must have them: this is not checked.
 spanOf :: FirstKeys -> Int -> Int -> Span
 spanOf keys from to = Span {offset, size = next - offset}
   where
@@ -775,6 +831,21 @@ cutsOf keys size = go 0 1
     go from block
       | block >= count = []
       | entryOffset keys block - from >= max 1 size = (entryOffset keys block, entryKey keys block) : go (entryOffset keys block) (block + 1)
+      | otherwise = go from (block + 1)
+
+-- | The first key of each piece of a file but the first, where the file is
+-- cut into pieces of whole blocks to be read one at a time. A piece ends
+-- when it has so many bytes, or as many blocks as hold so many bytes when
+-- they are full: the blocks of a compressed file have more bytes once
+-- read ("Sediment.Blocks") than the file has for them.
+pieceKeys :: FirstKeys -> Int -> [ByteString]
+pieceKeys keys size = go 0 1
+  where
+    most = max 1 (size `div` blockSize)
+    go from block
+      | block >= keysBlockCount keys = []
+      | block - from >= most || entryOffset keys block - entryOffset keys from >= size =
+          entryKey keys block : go block (block + 1)
       | otherwise = go from (block + 1)
 
 -- | A sorted file that is being written, record by record, with its

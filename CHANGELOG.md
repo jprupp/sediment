@@ -8,6 +8,17 @@ and this project adheres to the
 
 ## [Unreleased]
 
+### Changed
+
+- The blocks of the runs of a folder are compressed with zstd, each block alone.
+  The runs of mainnet's addresses and coins take 59 % and 67 % of the space, and
+  a lookup is still one read. The manifest is version 4. A folder of version 3
+  opens, with no new build: each fold or join writes the new tier compressed. A
+  program that knows only version 3 refuses the folder after that.
+- `joinAbove` counts the bytes of the file of the recent tier, compressed.
+- `RunEntry` and `RunFile` have a `form`: `Plain` or `Zstd`. `RunFile` is of
+  `Sediment.Blocks`, and `Sediment.Handle` gives it as before.
+
 ### Fixed
 
 - A run in writing no longer keeps about a byte of memory for each byte

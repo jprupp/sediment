@@ -169,7 +169,6 @@ import Control.Monad (forM, forM_, unless, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
-import Data.ByteString.Internal qualified as BI
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
 import Data.List (sort, sortOn)
@@ -177,10 +176,9 @@ import Data.List qualified as List
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (maybeToList)
-import Data.Word (Word64, Word8)
-import Foreign.ForeignPtr (ForeignPtr, withForeignPtr)
-import Foreign.Ptr (Ptr)
+import Data.Word (Word64)
 import Sediment.Array (recordsAt)
+import Sediment.Blocks (Buffers, RunFile (..), newBuffers, readBlocks, readThrough)
 import Sediment.Checksum (checksumBytes)
 import Sediment.Drive (removeDurably, syncFile, syncFolder, syncTogether, writeDurably)
 import Sediment.File (Expected (..), File (..), openPart, readInto)
@@ -190,11 +188,22 @@ import Sediment.HashIndex qualified as HashIndex
 import Sediment.Lock qualified as Lock
 import Sediment.Manifest (FileName, fileName, fileNameText)
 import Sediment.Manifest qualified as Lines
-import Sediment.Manifest.Typed (ArrayEntry (..), IndexEntry (..), Manifest (..), RunEntry (..), SlotsEntry (..), Tier (..), decodeManifest, encodeManifest, namedFiles)
+import Sediment.Manifest.Typed
+  ( ArrayEntry (..),
+    Form (..),
+    IndexEntry (..),
+    Manifest (..),
+    RunEntry (..),
+    SlotsEntry (..),
+    Tier (..),
+    decodeManifest,
+    encodeManifest,
+    namedFiles,
+  )
 import Sediment.Names (isOurs, lockName, manifestName, tablesOf, undoName)
 import Sediment.Recent (Recent, SlotRead (..))
 import Sediment.Recent qualified as Recent
-import Sediment.Run (FirstKeys, Span (..), blockFrom, blockOf, blockSize, blocksAt, bytesBelow, loadKeys)
+import Sediment.Run (blockFrom, blockNumber, blocksAt, bytesBelow, loadKeys)
 import Sediment.RunRecord (runRecordAt, runRecordSize)
 import Sediment.Schema
 import Sediment.Seeded (newSeed)
@@ -287,15 +296,6 @@ data SlotsFile = SlotsFile
     shape :: !SlotShape,
     count :: !Word64,
     bound :: !Word64
-  }
-
--- | A tier of a run: its file and its table of first keys.
-data RunFile = RunFile
-  { file :: !(File IO),
-    -- | the read of the file into memory of the caller: room for a count
-    -- of bytes, the offset and the count ('Sediment.File.readInto')
-    into :: !(Ptr Word8 -> Int -> Int -> IO Int),
-    keys :: !FirstKeys
   }
 
 -- | Why a folder was not opened.
@@ -736,16 +736,16 @@ find view table key
 
 -- | What 'find' gives for each of many keys of a run, in their order. It
 -- costs less than as many calls of 'find': the blocks of all the keys are
--- read into one buffer, one after the other, and the values are copied out
+-- read into the same memory, one after the other, and the values are copied out
 -- of it, so that a value does not keep the block that it was in.
 finds :: View -> RunTable -> [ByteString] -> IO [Maybe ByteString]
 finds view table wanted = do
-  buffer <- BI.mallocByteString blockSize
+  buffers <- newBuffers
   let one key
         | BS.length key /= table.keySize = pure Nothing
         | otherwise = do
             checkHeld view
-            fromFiles <- concat <$> mapM (\run -> valuesThrough buffer table.keySize run key) tiers
+            fromFiles <- concat <$> mapM (\run -> valuesThrough buffers table.keySize run key) tiers
             pure $! combined table key (fromFiles <> maybeToList (inLayer key))
   mapM one wanted
   where
@@ -764,22 +764,16 @@ combined table key = \case
 -- | The values of the records of a key in a tier, in their order: one
 -- read, of the block of the key.
 valuesIn :: Int -> RunFile -> ByteString -> IO [ByteString]
-valuesIn keySize run key = case blockOf run.keys key of
+valuesIn keySize run key = case blockNumber run.keys key of
   Nothing -> pure []
-  Just block -> blocksIn run block >>= orBroken . valuesOfKey keySize key
+  Just block -> readBlocks run block (block + 1) >>= orBroken . valuesOfKey keySize key
 
--- | 'valuesIn' with the block read into a buffer of 'blockSize' bytes,
--- which the next read may write over: the values are copies. A block that
--- is larger, of one key with much in it, is read as in 'valuesIn'.
-valuesThrough :: ForeignPtr Word8 -> Int -> RunFile -> ByteString -> IO [ByteString]
-valuesThrough buffer keySize run key = case blockOf run.keys key of
+-- | 'valuesIn' with the block read through memory that the next read may
+-- write over: the values are copies.
+valuesThrough :: Buffers -> Int -> RunFile -> ByteString -> IO [ByteString]
+valuesThrough buffers keySize run key = case blockNumber run.keys key of
   Nothing -> pure []
-  Just block
-    | block.size > blockSize -> blocksIn run block >>= orBroken . valuesOfKey keySize key
-    | otherwise -> do
-        got <- withForeignPtr buffer $ \room -> run.into room block.offset block.size
-        checkWhole block got
-        copiedValues keySize key (BI.BS buffer block.size)
+  Just block -> readThrough buffers run block >>= copiedValues keySize key
 
 -- | Copies of the values of a key in a block whose memory changes after
 -- this. GHC takes the bytes of a string for constant, and may move a look
@@ -798,19 +792,6 @@ valuesOfKey keySize key bytes = bytesBelow keySize (runRecordSize keySize) key b
       | at >= BS.length bytes = Right []
       | otherwise = runRecordAt keySize bytes at Left $ \found value size ->
           if found == key then (value :) <$> valuesAt (at + size) else Right []
-
--- | The bytes of blocks of a tier: one read.
-blocksIn :: RunFile -> Span -> IO ByteString
-blocksIn run blocks = do
-  bytes <- run.file.range blocks.offset blocks.size
-  checkWhole blocks (BS.length bytes)
-  pure bytes
-
--- | Refuses a read of blocks that gave another count of bytes.
-checkWhole :: Span -> Int -> IO ()
-checkWhole blocks got =
-  when (got /= blocks.size) . orBroken $
-    Left ("the file ends inside the " <> show blocks.size <> " bytes of blocks at " <> show blocks.offset)
 
 -- | What was read of a run, or the error that it is not what was written.
 orBroken :: Either String a -> IO a
@@ -892,8 +873,8 @@ tierRows keySize from run = blocks (blockFrom run.keys from) 1 (\bytes -> bytesB
   where
     blocks block many start = case blocksAt run.keys block many of
       Nothing -> End
-      Just (place, next) -> Unread $ do
-        bytes <- blocksIn run place
+      Just (_, next) -> Unread $ do
+        bytes <- readBlocks run block next
         recordsIn bytes (blocks next (min 16 (max 4 (2 * many))) (const (Right 0))) <$> orBroken (start bytes)
     -- The records of blocks from an offset on, then those after them
     recordsIn bytes after at
@@ -1004,7 +985,7 @@ openFilesWith restore folder before manifest = do
             let path = pathOf entry.file
                 size = fromIntegral entry.count
             (fd, file) <- openingBoth (path, Exactly size)
-            pure RunFile {file, into = readInto path size fd, keys}
+            pure RunFile {file, into = readInto path size fd, keys, form = entry.form}
         fds <- readIORef descriptors
         readers <- newTVarIO 1
         shut <- newTVarIO False
@@ -1130,7 +1111,17 @@ createEmpty folder schema options = do
         file <- named spec.name ".0.run"
         keys <- named spec.name ".0.keys"
         pure
-          ( RunEntry {name = spec.name, tier = Base, file, keys, keySize = spec.keySize, count = 0, checksum = checksumBytes BS.empty, keysChecksum = checksumBytes BS.empty},
+          ( RunEntry
+              { name = spec.name,
+                tier = Base,
+                file,
+                keys,
+                keySize = spec.keySize,
+                count = 0,
+                checksum = checksumBytes BS.empty,
+                keysChecksum = checksumBytes BS.empty,
+                form = Zstd
+              },
             [(file, BS.empty), (keys, BS.empty)]
           )
       pure
