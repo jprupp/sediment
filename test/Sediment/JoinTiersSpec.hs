@@ -99,7 +99,8 @@ spec = do
           (base, recent) <- [(large, large), (few, large), (Map.empty, large), (large, few)]
         ]
       $ \(form, base, recent) -> do
-        (largest, held) <- measured form (\write old new -> joinTiers write latest pieceSize old (Just new)) base recent
+        (largest, held) <-
+          measured form (\write old new -> joinTiers write latest pieceSize old (Just new)) base recent
         largest `shouldSatisfy` (<= piece)
         held `shouldSatisfy` (<= 2 * piece)
     it "is a piece of the tier before in a fold"
