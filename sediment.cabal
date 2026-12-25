@@ -52,6 +52,7 @@ library
       Sediment.Fold
       Sediment.Handle
       Sediment.HashIndex
+      Sediment.IndexParts
       Sediment.Join
       Sediment.Key
       Sediment.Lock

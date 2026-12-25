@@ -23,10 +23,10 @@
 --
 -- A flat file is written by several tasks, each at the place of its
 -- records, and read back by parts. It gets its whole size when it is
--- created ('createFlat'), and a task reads or writes a part through a
--- descriptor of its own ('readAt', 'writeAt'): the @unix@ package has
--- no call that reads or writes at a place, so a descriptor that two
--- tasks shared would have its place moved by one under the other.
+-- created ('createFlat'). A task reads a part through a descriptor of its
+-- own ('readAt'): the read moves the place of the descriptor. A write
+-- names its place in the call of the system (@pwrite@), so tasks may share
+-- a descriptor for 'writeAt'.
 --
 -- A write of a few bytes at a place whose page is not in the cache of
 -- the system waits for the drive to read that page, and ext4 does one
@@ -73,6 +73,7 @@ module Sediment.Drive
     createFlat,
     readAt,
     writeAt,
+    startToDrive,
     withFd,
     readAhead,
     pageRanges,
@@ -114,12 +115,13 @@ import System.Directory (doesFileExist, removeFile, renameFile)
 import System.FilePath (takeDirectory, (</>))
 import System.IO (Handle, IOMode (WriteMode), SeekMode (AbsoluteSeek), withBinaryFile)
 import System.IO.Error (isDoesNotExistError, isFullError)
-import System.Posix.Fcntl (Advice (AdviceWillNeed), fileAdvise, fileAllocate)
+import System.Posix.Error (throwErrnoPathIfMinus1Retry)
+import System.Posix.Fcntl (Advice (AdviceDontNeed, AdviceWillNeed), fileAdvise, fileAllocate)
 import System.Posix.Files (FileStatus, fileSize, getFdStatus, getFileStatus, removeLink, setFdSize, setFileMode)
-import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly, WriteOnly), closeFd, defaultFileFlags, fdReadBuf, fdSeek, fdWriteBuf, openFd)
+import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly, WriteOnly), closeFd, defaultFileFlags, fdReadBuf, fdSeek, openFd)
 import System.Posix.IO qualified as Posix (OpenMode)
 import System.Posix.Internals (withFilePath)
-import System.Posix.Types (Fd (..))
+import System.Posix.Types (COff (..), CSsize (..), Fd (..))
 import System.Posix.Unistd (fileSynchronise)
 import Text.Printf (printf)
 
@@ -286,8 +288,8 @@ endsBefore path descriptor at size = do
   end <- fileSize <$> getFdStatus descriptor
   ioError . userError $ path <> ": the file ends at byte " <> show end <> ", before the " <> show size <> " bytes that were to be read at byte " <> show at
 
--- | Writes this count of bytes at a place of a flat file, through a
--- descriptor that no other thread uses. Throws an 'IOError' when the
+-- | Writes this count of bytes at a place of a flat file. Several threads
+-- may write through one descriptor, each at places of its own. Throws an 'IOError' when the
 -- system takes no byte, as on a drive that is full: the path is for
 -- that message.
 --
@@ -296,15 +298,27 @@ endsBefore path descriptor at size = do
 -- that the system cut short is completed by a second call: nobody else
 -- writes these bytes of the file.
 writeAt :: FilePath -> Fd -> Int -> Ptr Word8 -> Int -> IO ()
-writeAt path descriptor at bytes size = do
-  _ <- fdSeek descriptor AbsoluteSeek (fromIntegral at)
-  let go written
-        | written >= size = pure ()
-        | otherwise =
-            fdWriteBuf descriptor (bytes `plusPtr` written) (fromIntegral (min largestCall (size - written))) >>= \case
-              0 -> ioError . userError $ path <> ": only " <> show written <> " of " <> show size <> " bytes could be written at byte " <> show at <> ". Is the drive full?"
-              more -> go (written + fromIntegral more)
-  go 0
+writeAt path descriptor at bytes size = go 0
+  where
+    go written
+      | written >= size = pure ()
+      | otherwise =
+          throwErrnoPathIfMinus1Retry "write" path (c_pwrite descriptor (bytes `plusPtr` written) (fromIntegral (min largestCall (size - written))) (fromIntegral (at + written))) >>= \case
+            0 -> ioError . userError $ path <> ": only " <> show written <> " of " <> show size <> " bytes could be written at byte " <> show at <> ". Is the drive full?"
+            more -> go (written + fromIntegral more)
+
+-- | @pwrite@ of the C library.
+foreign import ccall safe "pwrite"
+  c_pwrite :: Fd -> Ptr Word8 -> CSize -> COff -> IO CSsize
+
+-- | Asks the system to start to write these bytes of a file, a place and a
+-- count, to the drive, and does not wait: so that little is left for the
+-- sync that comes later. The system also drops from its cache those of them
+-- that are on the drive already.
+startToDrive :: Fd -> Int -> Int -> IO ()
+startToDrive descriptor at size =
+  -- A count of 0 would stand for the rest of the file
+  when (size > 0) (fileAdvise descriptor (fromIntegral at) (fromIntegral size) AdviceDontNeed)
 
 -- | Runs an action with a descriptor of a file that is there, for the
 -- one thread that reads or writes at places of it.

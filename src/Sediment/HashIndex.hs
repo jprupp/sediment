@@ -69,7 +69,9 @@
 --
 -- An index is built whole from its records, in any order ('buildIndex'),
 -- or part by part, a range of buckets at a time, when its records do not
--- fit in memory ('buildPart', 'directoryOf').
+-- fit in memory ('buildPart', 'directoryOf'). The first build makes its
+-- records and its parts in memory of its own, with no object of the heap
+-- for a record ('cutRecords', 'buildPartInPlace').
 -- The records of an index can be taken back out ('indexRecords'), so a
 -- fold makes the recent index of a table again from the one before it and
 -- its new records, and a join makes a new base from both tiers.
@@ -81,11 +83,13 @@ module Sediment.HashIndex
     layoutFor,
     knownBits,
     recordOf,
+    cutRecords,
     bucketOfRecord,
 
     -- * Building
     buildIndex,
     buildPart,
+    buildPartInPlace,
     directoryOf,
     indexRecords,
     bucketRecords,
@@ -107,18 +111,19 @@ import Control.Monad (forM_, unless, when)
 import Data.Bits (shiftL, shiftR, (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
-import Data.ByteString.Internal (unsafeCreate)
-import Data.ByteString.Unsafe (unsafeIndex, unsafeUseAsCString)
+import Data.ByteString.Internal (ByteString (BS), mallocByteString, unsafeCreate)
+import Data.ByteString.Unsafe (unsafeDrop, unsafeIndex, unsafeTake, unsafeUseAsCString)
 import Data.Vector.Unboxed qualified as VU
 import Data.Vector.Unboxed.Mutable qualified as VUM
 import Data.Word (Word64, Word8)
-import Foreign.Marshal.Utils (copyBytes)
+import Foreign.ForeignPtr (withForeignPtr)
+import Foreign.Marshal.Utils (copyBytes, moveBytes)
 import Foreign.Ptr (Ptr, castPtr, plusPtr)
 import Foreign.Storable (pokeByteOff)
 import Sediment.File (File (..))
-import Sediment.Key.Unchecked (word64At)
-import Sediment.Seeded (Seed, keyed)
-import Sediment.Sort (Layout (Layout), sortRecords)
+import Sediment.Key.Unchecked (peekWord64, pokeWord64, word64At)
+import Sediment.Seeded (Seed, keyed, keyedWord)
+import Sediment.Sort (Layout (Layout), sortBuffer)
 import System.IO.Unsafe (unsafePerformIO)
 
 -- | How the keys of an index are cut, and what each record holds.
@@ -197,6 +202,34 @@ recordOf layout key payload = do
   when (BS.length payload /= layout.payloadSize) (Left "a payload of a hash index is not of the size of its layout")
   pure (prefix <> payload)
 
+-- | The records that 'recordOf' makes of keys of one size, each followed by
+-- its payload, one after the other in memory with room for them: 8 bytes and
+-- the payload for each. With 'AsIs', keys of fewer than 8 bytes are refused.
+-- Bytes that are not whole keys and payloads are refused.
+cutRecords ::
+  HashLayout ->
+  -- | the size of each key
+  Int ->
+  ByteString ->
+  Ptr Word8 ->
+  IO (Either String ())
+cutRecords layout keySize input out
+  | layout.cut == AsIs && keySize < 8 = pure (Left "a key of a hash index has fewer than 8 bytes")
+  | BS.length input `mod` size /= 0 = pure (Left "the keys and payloads of a hash index are not whole")
+  | otherwise = Right <$> unsafeUseAsCString input (\from -> go (castPtr from) 0)
+  where
+    size = keySize + layout.payloadSize
+    count = BS.length input `div` size
+    go :: Ptr Word8 -> Int -> IO ()
+    go from i = when (i < count) $ do
+      let at = i * size
+          to = out `plusPtr` (i * recordSize layout)
+      pokeWord64 to $ case layout.cut of
+        AsIs -> word64At input at
+        Seeded seed -> keyedWord seed (unsafeTake keySize (unsafeDrop at input))
+      copyBytes (to `plusPtr` 8) (from `plusPtr` (at + keySize)) layout.payloadSize
+      go from (i + 1)
+
 -- | The 8 bytes of a key that choose its bucket and its fingerprint.
 cutKey :: HashLayout -> ByteString -> Either String ByteString
 cutKey layout key = case layout.cut of
@@ -265,31 +298,69 @@ buildPart ::
   Int ->
   ByteString ->
   Either String (ByteString, VU.Vector Int)
-buildPart layout from to records = do
-  checkLayout layout
-  unless (0 <= from && from <= to && to <= bucketCount layout) (Left "the buckets of a part of a hash index are not inside its layout")
-  when (BS.length records `mod` recordSize layout /= 0) (Left "the records of a hash index are not whole")
-  sorted <- either (Left . ("the records of a hash index do not sort: " <>) . show) Right (sortRecords (Layout (recordSize layout) 0 8) records)
-  let count = BS.length sorted `div` recordSize layout
-      record i = BS.take (recordSize layout) (BS.drop (i * recordSize layout) sorted)
-      prefixes = VU.generate count (prefixOf . record)
-      outside prefix = let bucket = bucketOf layout prefix in bucket < from || bucket >= to
-  when (VU.any outside prefixes) (Left "a record of a part of a hash index is of a bucket outside the part")
-  let index = unsafeCreate (count * storedSize layout) $ \out ->
-        unsafeUseAsCString sorted $ \input ->
-          forM_ [0 .. count - 1] $ \i -> do
-            let fingerprint = fingerprintOf layout (prefixes VU.! i)
-                at = i * storedSize layout
-            forM_ [0 .. layout.fingerprintSize - 1] $ \b ->
-              pokeByteOff out (at + b) (fromIntegral (fingerprint `shiftR` (8 * (layout.fingerprintSize - 1 - b))) :: Word8)
-            copyBytes (out `plusPtr` (at + layout.fingerprintSize)) (castPtr input `plusPtr` (i * recordSize layout + 8) :: Ptr Word8) layout.payloadSize
-      counts = unsafePerformIO $ do
-        counted <- VUM.replicate (to - from) (0 :: Int)
-        VU.forM_ prefixes $ \prefix -> VUM.modify counted (+ 1) (bucketOf layout prefix - from)
-        VU.unsafeFreeze counted
-  -- Counted now: counts that are not hold the prefixes of their part, and
-  -- whoever writes an index part by part keeps the counts of all parts
-  counts `seq` pure (index, counts)
+buildPart layout from to records = unsafePerformIO $
+  unsafeUseAsCString records $ \bytes -> do
+    -- A copy that belongs to this call alone
+    memory <- mallocByteString (BS.length records)
+    built <- withForeignPtr memory $ \copy -> do
+      copyBytes copy (castPtr bytes) (BS.length records)
+      buildPartInPlace layout from to copy (BS.length records)
+    pure ((\(size, counts) -> (BS memory size, counts)) <$> built)
+
+-- | 'buildPart' in the memory that holds the records, so many bytes, which
+-- must be pinned: the part replaces them, from the start of the memory, and
+-- takes the count of bytes given with the counts of the buckets. A stored
+-- record is never larger than the record it is made of. After a refusal the
+-- memory holds nothing of use.
+buildPartInPlace ::
+  HashLayout ->
+  -- | the first bucket of the part
+  Int ->
+  -- | the bucket after the last one of the part
+  Int ->
+  Ptr Word8 ->
+  Int ->
+  IO (Either String (Int, VU.Vector Int))
+buildPartInPlace layout from to memory bytes = case checked of
+  Left why -> pure (Left why)
+  Right () ->
+    sortBuffer (Layout (recordSize layout) 0 8) memory bytes >>= \case
+      Left why -> pure (Left ("the records of a hash index do not sort: " <> show why))
+      Right () -> do
+        counts <- VUM.replicate (to - from) (0 :: Int)
+        inside <- store counts 0
+        if inside
+          then Right . (count * storedSize layout,) <$> VU.unsafeFreeze counts
+          else pure (Left "a record of a part of a hash index is of a bucket outside the part")
+  where
+    checked = do
+      checkLayout layout
+      unless (0 <= from && from <= to && to <= bucketCount layout) (Left "the buckets of a part of a hash index are not inside its layout")
+      when (bytes `mod` recordSize layout /= 0) (Left "the records of a hash index are not whole")
+    count = bytes `div` recordSize layout
+    -- Stores the records from the one of this rank on, and says whether all
+    -- are of the buckets of the part. A stored record ends where the next
+    -- record starts, or before, so none is written over before it is read
+    store :: VUM.IOVector Int -> Int -> IO Bool
+    store counts i
+      | i == count = pure True
+      | otherwise = do
+          let record = memory `plusPtr` (i * recordSize layout)
+              stored = memory `plusPtr` (i * storedSize layout)
+          prefix <- peekWord64 record
+          let bucket = bucketOf layout prefix
+          if bucket < from || bucket >= to
+            then pure False
+            else do
+              VUM.unsafeModify counts (+ 1) (bucket - from)
+              pokeFingerprint stored (fingerprintOf layout prefix) (layout.fingerprintSize - 1)
+              moveBytes (stored `plusPtr` layout.fingerprintSize) (record `plusPtr` 8) layout.payloadSize
+              store counts (i + 1)
+    -- The bytes of a fingerprint, from the last to the first
+    pokeFingerprint :: Ptr Word8 -> Word64 -> Int -> IO ()
+    pokeFingerprint stored rest b = when (b >= 0) $ do
+      pokeByteOff stored b (fromIntegral rest :: Word8)
+      pokeFingerprint stored (rest `shiftR` 8) (b - 1)
 
 -- | The directory of an index from the count of records of each of its
 -- buckets, in their order. Refused: another count of buckets than the

@@ -5,10 +5,14 @@
 -- byte changes it.
 module Sediment.ChecksumSpec (spec) where
 
-import Control.Monad (foldM)
+import Control.Monad (foldM, forM_)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.ByteString.Unsafe (unsafePackCStringLen)
 import Data.Word (Word64)
+import Foreign.Marshal.Alloc (allocaBytes)
+import Foreign.Marshal.Utils (fillBytes)
+import Foreign.Ptr (castPtr)
 import Sediment.Checksum
 import Sediment.Drive (withFd)
 import Sediment.File (positionedFile)
@@ -57,6 +61,15 @@ spec = do
             | otherwise = BS.take 1000 bytes : thousands (BS.drop 1000 bytes)
       (foldM addBytes noBytes (thousands (filler 1048577)) >>= checksumSoFar)
         `shouldReturn` Checksum 0x7b94201116b83988
+    it "may change in memory once they are added" $
+      -- Less than a stripe of 32 bytes, and more
+      forM_ [20, 40] $ \size -> do
+        summing <- allocaBytes size $ \memory -> do
+          fillBytes memory 1 size
+          summed <- unsafePackCStringLen (castPtr memory, size) >>= addBytes noBytes
+          fillBytes memory 2 size
+          pure summed
+        checksumSoFar summing `shouldReturn` checksumBytes (BS.replicate size 1)
   describe "hex" $ do
     prop "round trips" $ \word ->
       checksumFromHex (checksumHex (Checksum word)) === Just (Checksum word)
