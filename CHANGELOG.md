@@ -32,6 +32,9 @@ and this project adheres to the
 
 ### Fixed
 
+- `Sediment.Checksum.addBytes` copies the bytes that it keeps before it returns.
+  It copied them at its next use, so memory freed or changed in between gave a
+  wrong checksum. No caller before the index of several tasks did that.
 - A run in writing no longer keeps about a byte of memory for each byte
   written: a run of 400 MB held 396 MiB, and now 4.
 - The recent layer merges its segments from bytes to bytes, with no object of

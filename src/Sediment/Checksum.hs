@@ -139,7 +139,8 @@ noBytes :: Summing
 noBytes = Summing {lanes = firstLanes, added = 0, rest = BS.empty}
 
 -- | Adds the next bytes of the file, however it is cut. Nothing of their
--- memory is kept.
+-- memory is kept: the bytes left over are copied before this returns, so the
+-- caller may free or change the memory at once.
 addBytes :: Summing -> ByteString -> IO Summing
 addBytes before bytes = do
   let size = before.added + BS.length bytes
@@ -148,11 +149,11 @@ addBytes before bytes = do
       (edge, inner) = BS.splitAt missing bytes
       whole = BS.length inner - BS.length inner `mod` stripe
   if BS.length edge < missing
-    then pure Summing {lanes = before.lanes, added = size, rest = before.rest <> edge}
+    then pure $! Summing {lanes = before.lanes, added = size, rest = before.rest <> edge}
     else do
       joined <- into before.lanes (before.rest <> edge)
       lanes <- into joined (BS.take whole inner)
-      pure Summing {lanes, added = size, rest = BS.copy (BS.drop whole inner)}
+      pure $! Summing {lanes, added = size, rest = BS.copy (BS.drop whole inner)}
   where
     into lanes stripesOf = unsafeUseAsCStringLen stripesOf (\(start, size) -> stripes (castPtr start) size lanes)
 
