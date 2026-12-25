@@ -32,6 +32,7 @@ module Sediment.Seeded
     keyed,
     keyedWord,
     keyed128,
+    pokeKeyed128,
   )
 where
 
@@ -44,7 +45,7 @@ import Data.ByteString.Internal (unsafeCreate)
 import Data.ByteString.Unsafe (unsafeIndex)
 import Data.Char (digitToInt, intToDigit)
 import Data.Word (Word64, Word8, byteSwap64)
-import Foreign.Ptr (plusPtr)
+import Foreign.Ptr (Ptr, plusPtr)
 import Sediment.Key.Unchecked (pokeWord64, word64At)
 import System.IO (IOMode (ReadMode), withBinaryFile)
 
@@ -107,6 +108,7 @@ sipRound (State v0 v1 v2 v3) =
       b3 = a1 `rotateL` 17 `xor` b2
       b4 = b2 `rotateL` 32
    in State b0 b3 b4 b1
+{-# INLINE sipRound #-}
 
 -- | The state after SipHash has taken in a message, last word included,
 -- with @tweak@ xor-ed into @v1@ at the start: 0 for 64 bits of output,
@@ -155,7 +157,12 @@ keyedWord seed message = finish (xorV2 (absorb 0 seed message) 0xff)
 -- least significant byte first: reverse each half to compare.) A key of
 -- any length is hashed.
 keyed128 :: Seed -> ByteString -> ByteString
-keyed128 seed message = unsafeCreate 16 $ \out -> do
+keyed128 seed message = unsafeCreate 16 (pokeKeyed128 seed message)
+
+-- | Writes the 16 bytes of 'keyed128' to memory, with no string made for
+-- them: for the many keys of a build.
+pokeKeyed128 :: Seed -> ByteString -> Ptr Word8 -> IO ()
+pokeKeyed128 seed message out = do
   pokeWord64 out first
   pokeWord64 (out `plusPtr` 8) (finish (xorV1 afterFirst 0xdd))
   where
