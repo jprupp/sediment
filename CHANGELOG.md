@@ -22,6 +22,7 @@ and this project adheres to the
   (`Sediment.IndexParts`). The files have the same bytes as before, for any count
   of tasks and any memory. A part of an index takes a third of the memory it
   took, and an index of one part goes through a temporary file as well.
+- `Sediment.Seeded.pokeKeyed128` writes the hash of 128 bits straight to memory.
 - `Sediment.Drive.writeAt` names its place in the call of the system, so several
   threads can write through one descriptor.
 - `closeBlockWriter` gives the checksum of the file with its table.
