@@ -58,7 +58,7 @@ spec = do
         let path = folder </> "run"
         writer <- openBlockWriter path 2
         mapM_ (writeBlockRecord writer . uncurry runRecord) records
-        table <- closeBlockWriter writer
+        (table, _) <- closeBlockWriter writer
         bytes <- BS.readFile path
         pure ((bytes, table) === wanted)
   it "a run with no record gives none" $ forM_ [Plain, Zstd] $ \form -> do
@@ -73,7 +73,7 @@ spec = do
     wanted <- runBytes Zstd 3 records
     writer <- openBlockWriter path 3
     mapM_ (writeBlockRecord writer . uncurry runRecord) records
-    table <- closeBlockWriter writer
+    (table, _) <- closeBlockWriter writer
     bytes <- BS.readFile path
     (bytes, table) == wanted `shouldBe` True
   it "the writer takes records of megabytes, alone and between small ones" $ withFolder $ \folder -> do
@@ -88,7 +88,7 @@ spec = do
     wanted <- runBytes Zstd 2 records
     writer <- openBlockWriter path 2
     mapM_ (writeBlockRecord writer . uncurry runRecord) records
-    table <- closeBlockWriter writer
+    (table, _) <- closeBlockWriter writer
     bytes <- BS.readFile path
     (bytes, table) == wanted `shouldBe` True
   it "refuses records out of order" $ do

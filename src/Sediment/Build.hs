@@ -26,13 +26,15 @@
 --       Empty slots are all @ff@ bytes ("Sediment.Slots").
 --     * a sorted run: 'addRun' gives an action that takes its records,
 --       in the order of their keys, and one that ends the run.
+--       'addRunParts' takes the records in parts, such as the buckets of
+--       a build, and has several tasks make and write them at once: for a
+--       run of many gigabytes.
 --     * a hash index: 'addIndex' takes files of its records, a key and
 --       a payload each, in any order.
 --
---    The files of a run and of an index never change once written: each
---    is read back once, from the cache of the system while it is still
---    there, for the checksum that the manifest holds
---    ("Sediment.Checksum").
+--    The files of a run and of an index never change once written: the
+--    manifest holds a checksum of each ("Sediment.Checksum"), which is
+--    made of the bytes as they are written. No file is read back.
 --
 -- 3. 'commit' checks that every table of the schema was built and that
 --    each file has the size of its count; has the system write every
@@ -72,6 +74,8 @@ module Sediment.Build
     -- * The tables
     pathOf,
     addRun,
+    addRunParts,
+    RunPart (..),
     addIndex,
     addIndexWith,
 
@@ -101,7 +105,7 @@ import Data.Vector qualified as V
 import Data.Vector.Unboxed qualified as VU
 import Data.Word (Word64)
 import Sediment.Blocks (closeBlockWriter, openBlockWriter, writeBlockRecord)
-import Sediment.Checksum (Checksum, sumsOf)
+import Sediment.Checksum (Checksum, addBytes, checksumBytes, checksumSoFar, noBytes)
 import Sediment.Drive (removeIfThere, syncFolder, syncTogether, writeDurably)
 import Sediment.HashIndex (Directory, HashLayout (..), KeyCut (..), buildIndex, buildPart, directoryBytes, directoryOf, layoutFor, recordOf)
 import Sediment.Lock (LockFailure, releaseLock, takeLock)
@@ -119,6 +123,7 @@ import Sediment.Manifest.Typed
   )
 import Sediment.Names (arrayFile, indexFiles, isOurs, lockName, manifestName, runFiles, slotsFile, tablesOf)
 import Sediment.Run (keysEnd, storedKeys)
+import Sediment.RunParts (RunPart (..), writeRunParts)
 import Sediment.RunRecord (runRecord)
 import Sediment.Schema
 import Sediment.Seeded (Seed, newSeed)
@@ -300,27 +305,13 @@ failed builder failure = modifyMVar_ builder.state (\state -> pure state {failur
 -- is refused is noted, the records after it are not taken, and 'commit'
 -- gives the reason. The records are gathered to 4 MiB, then compressed on
 -- every core of the program and written ("Sediment.Blocks"). Ending the
--- run closes its file and writes its table
--- of first keys, then reads both back once for their checksums; a second
--- end does nothing.
+-- run closes its file and writes its table of first keys; a second end
+-- does nothing.
 addRun :: Builder -> Name -> IO (ByteString -> ByteString -> IO (), IO ())
-addRun builder name = case [spec | spec <- builder.schema.runs, spec.name == name] of
-  [] -> failed builder (NotInSchema name) >> pure ignored
-  spec : _ -> do
-    begun <- modifyMVar builder.state $ \state ->
-      if
-        | state.finished -> pure (state, False)
-        | Map.member name state.runsBegun -> pure (state {failures = BadTable name "the run is built twice" : state.failures}, False)
-        | otherwise -> pure (state {runsBegun = Map.insert name Nothing state.runsBegun}, True)
-    if not begun
-      then pure ignored
-      else case runFiles name 0 of
-        Left why -> failed builder (BadSchema why) >> pure ignored
-        Right (file, keysFile) -> begin spec (builder.folder </> fileNameText file) (builder.folder </> fileNameText keysFile)
+addRun builder name = beginRun builder name >>= maybe (pure (\_ _ -> pure (), pure ())) begin
   where
-    ignored = (\_ _ -> pure (), pure ())
-    begin :: RunSpec -> FilePath -> FilePath -> IO (ByteString -> ByteString -> IO (), IO ())
-    begin spec path keysPath = do
+    begin :: (RunSpec, FilePath, FilePath) -> IO (ByteString -> ByteString -> IO (), IO ())
+    begin (spec, path, keysPath) = do
       writer <- openBlockWriter path spec.keySize
       -- The key before, the first refusal, and whether the run ended
       lastKey <- newIORef Nothing
@@ -344,15 +335,60 @@ addRun builder name = case [spec | spec <- builder.schema.runs, spec.name == nam
               True -> pure ()
               False -> do
                 writeIORef ended True
-                keys <- closeBlockWriter writer
+                (keys, recordsSum) <- closeBlockWriter writer
+                let table = storedKeys keys
                 why <- readIORef refusal
                 case why of
                   Just reason -> failed builder (BadTable name reason)
                   Nothing ->
-                    try @IOException (BS.writeFile keysPath (storedKeys keys) >> sumsOf path keysPath) >>= \case
+                    try @IOException (BS.writeFile keysPath table) >>= \case
                       Left e -> failed builder (DriveFailed (show e))
-                      Right sums -> modifyMVar_ builder.state (\state -> pure state {runsBegun = Map.insert name (Just (fromIntegral (keysEnd keys), sums)) state.runsBegun})
+                      Right () -> endRun builder name (keysEnd keys) (recordsSum, checksumBytes table)
       pure (put, end)
+
+-- | Writes a sorted run from its parts, several at once, and returns when
+-- it is written ("Sediment.RunParts"): at most this count of parts at
+-- once, which share this many bytes of memory. The parts are in the order
+-- of their keys: every key of a part is below those of the next. The run
+-- holds the same records as one of 'addRun'; only the cuts of its blocks
+-- differ, at the borders of the parts.
+--
+-- A part that throws, a write that fails and records that no run may hold
+-- stop the other parts, and the call throws once all have ended. The run
+-- then counts as not ended, and 'commit' refuses the build. A name that is
+-- no run of the schema, or a run built already, is noted as by 'addRun',
+-- and no part is run.
+addRunParts :: Builder -> Name -> Int -> Int -> [RunPart] -> IO ()
+addRunParts builder name tasks memory parts =
+  beginRun builder name >>= \begun -> forM_ begun $ \(spec, path, keysPath) -> do
+    (size, sums) <- writeRunParts path keysPath spec.keySize tasks memory parts
+    endRun builder name size sums
+
+-- | Notes that a run is begun, and gives it with the paths of its two
+-- files: or nothing, when it cannot be built, for the reason noted.
+beginRun :: Builder -> Name -> IO (Maybe (RunSpec, FilePath, FilePath))
+beginRun builder name = case [spec | spec <- builder.schema.runs, spec.name == name] of
+  [] -> Nothing <$ failed builder (NotInSchema name)
+  spec : _ -> do
+    begun <- modifyMVar builder.state $ \state ->
+      if
+        | state.finished -> pure (state, False)
+        | Map.member name state.runsBegun ->
+            pure (state {failures = BadTable name "the run is built twice" : state.failures}, False)
+        | otherwise -> pure (state {runsBegun = Map.insert name Nothing state.runsBegun}, True)
+    if not begun
+      then pure Nothing
+      else case runFiles name 0 of
+        Left why -> Nothing <$ failed builder (BadSchema why)
+        Right (file, keysFile) -> pure (Just (spec, path file, path keysFile))
+  where
+    path = (builder.folder </>) . fileNameText
+
+-- | Notes that a run is written, with its bytes and its checksums.
+endRun :: Builder -> Name -> Int -> Sums -> IO ()
+endRun builder name size sums =
+  modifyMVar_ builder.state $ \state ->
+    pure state {runsBegun = Map.insert name (Just (fromIntegral size, sums)) state.runsBegun}
 
 -- | The most bytes of the cut records of a part of a hash index that
 -- 'addIndex' sorts in memory at once: 256 MiB. The sort and the part
@@ -407,14 +443,14 @@ writeIndex partBytes seed spec paths indexPath directoryPath = do
             records <- BS.concat . concat <$> forM paths (\path -> cutFile layout path (\cut -> pure [cut]))
             case buildIndex layout records of
               Left why -> pure (Left why)
-              Right (index, directory) -> Right directory <$ BS.writeFile indexPath index
+              Right (index, directory) -> Right (directory, checksumBytes index) <$ BS.writeFile indexPath index
           else inParts layout partBits
       case result of
         Left why -> pure (Left why)
-        Right directory -> do
-          BS.writeFile directoryPath (directoryBytes directory)
-          sums <- sumsOf indexPath directoryPath
-          pure (Right (layout, fromIntegral count, sums))
+        Right (directory, indexSum) -> do
+          let bytes = directoryBytes directory
+          BS.writeFile directoryPath bytes
+          pure (Right (layout, fromIntegral count, (indexSum, checksumBytes bytes)))
   where
     inSize = spec.keySize + spec.payload
     cutSize = 8 + spec.payload
@@ -440,7 +476,7 @@ writeIndex partBytes seed spec paths indexPath directoryPath = do
     -- The cut records spread over the files of the parts by the first
     -- bits of their buckets, then each part sorted and written at the end
     -- of the index, in the order of the buckets
-    inParts :: HashLayout -> Int -> IO (Either String Directory)
+    inParts :: HashLayout -> Int -> IO (Either String (Directory, Checksum))
     inParts layout partBits = do
       let parts = 2 ^ partBits :: Int
           partPath k = indexPath <> "." <> show k <> ".new"
@@ -456,16 +492,23 @@ writeIndex partBytes seed spec paths indexPath directoryPath = do
           foldM
             ( \done k -> case done of
                 Left why -> pure (Left why)
-                Right counts -> do
+                Right (counts, summing) -> do
                   records <- BS.readFile (partPath k)
                   removeIfThere (partPath k)
                   case buildPart layout (k * bucketsOfPart) ((k + 1) * bucketsOfPart) records of
                     Left why -> pure (Left why)
-                    Right (bytes, partCounts) -> BS.hPut index bytes >> pure (Right (partCounts : counts))
+                    Right (bytes, partCounts) -> do
+                      BS.hPut index bytes
+                      after <- addBytes summing bytes
+                      pure (Right (partCounts : counts, after))
             )
-            (Right [])
+            (Right ([], noBytes))
             [0 .. parts - 1]
-        pure (built >>= directoryOf layout . VU.concat . reverse)
+        case built of
+          Left why -> pure (Left why)
+          Right (counts, summing) -> do
+            indexSum <- checksumSoFar summing
+            pure ((,indexSum) <$> directoryOf layout (VU.concat (reverse counts)))
     openBuffered :: FilePath -> IO Handle
     openBuffered path = do
       handle <- openBinaryFile path WriteMode

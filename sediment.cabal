@@ -62,6 +62,7 @@ library
       Sediment.Parallel
       Sediment.Recent
       Sediment.Run
+      Sediment.RunParts
       Sediment.RunRecord
       Sediment.Schema
       Sediment.Seeded
@@ -126,6 +127,7 @@ test-suite spec
       Sediment.OpenedFiles
       Sediment.ParallelSpec
       Sediment.RecentSpec
+      Sediment.RunPartsSpec
       Sediment.RunSpec
       Sediment.SeededSpec
       Sediment.SettleSpec

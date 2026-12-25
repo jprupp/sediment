@@ -5,6 +5,7 @@
 -- byte changes it.
 module Sediment.ChecksumSpec (spec) where
 
+import Control.Monad (foldM)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Word (Word64)
@@ -41,6 +42,21 @@ spec = do
               withFd path ReadOnly (checksumOf . positionedFile path size) `shouldReturn` Checksum expected
       )
       ((0, 0xef46db3751d8e999) : known)
+  describe "the bytes of a file added as they are written" $ do
+    prop "give the checksum of the whole, however they are cut" $ \cuts (NonNegative size) -> ioProperty $ do
+      let bytes = filler (size * 7)
+          pieces :: ByteString -> [NonNegative (Small Int)] -> [ByteString]
+          pieces rest = \case
+            [] -> [rest]
+            NonNegative (Small cut) : others -> let (piece, left) = BS.splitAt cut rest in piece : pieces left others
+      summed <- foldM addBytes noBytes (pieces bytes cuts) >>= checksumSoFar
+      pure (summed === checksumBytes bytes)
+    it "give the known answer of a mebibyte and a byte, in pieces of 1,000 bytes" $ do
+      let thousands bytes
+            | BS.null bytes = []
+            | otherwise = BS.take 1000 bytes : thousands (BS.drop 1000 bytes)
+      (foldM addBytes noBytes (thousands (filler 1048577)) >>= checksumSoFar)
+        `shouldReturn` Checksum 0x7b94201116b83988
   describe "hex" $ do
     prop "round trips" $ \word ->
       checksumFromHex (checksumHex (Checksum word)) === Just (Checksum word)

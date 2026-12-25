@@ -17,6 +17,9 @@
 --
 -- A file is read from its start to its end in pieces of 1 MiB, so the
 -- memory does not grow with the file.
+--
+-- A build does not read a file back: it adds the bytes as it writes them,
+-- in the order of the file ('noBytes', 'addBytes', 'checksumSoFar').
 module Sediment.Checksum
   ( Checksum (..),
     checksumHex,
@@ -26,11 +29,18 @@ module Sediment.Checksum
     checksumFd,
     checksumFile,
     sumsOf,
+
+    -- * Bytes added as they are written
+    Summing,
+    noBytes,
+    addBytes,
+    checksumSoFar,
   )
 where
 
 import Data.Bits (rotateL, shiftR, xor, (.&.))
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Unsafe (unsafeUseAsCStringLen)
 import Data.Char (digitToInt, intToDigit)
@@ -113,6 +123,43 @@ checksumFd descriptor = withMemory piece $ \memory -> do
           then go after (total + got)
           else finish after (total + got) (memory `plusPtr` whole) (got - whole)
   go firstLanes 0
+
+-- | The checksum of a file that is being written, as far as its bytes were
+-- added.
+data Summing = Summing
+  { lanes :: !Lanes,
+    -- | the bytes added
+    added :: !Int,
+    -- | the bytes after the last whole stripe, in memory of their own
+    rest :: !ByteString
+  }
+
+-- | Before the first byte of a file.
+noBytes :: Summing
+noBytes = Summing {lanes = firstLanes, added = 0, rest = BS.empty}
+
+-- | Adds the next bytes of the file, however it is cut. Nothing of their
+-- memory is kept.
+addBytes :: Summing -> ByteString -> IO Summing
+addBytes before bytes = do
+  let size = before.added + BS.length bytes
+      -- What makes the bytes left from before a whole stripe
+      missing = if BS.null before.rest then 0 else stripe - BS.length before.rest
+      (edge, inner) = BS.splitAt missing bytes
+      whole = BS.length inner - BS.length inner `mod` stripe
+  if BS.length edge < missing
+    then pure Summing {lanes = before.lanes, added = size, rest = before.rest <> edge}
+    else do
+      joined <- into before.lanes (before.rest <> edge)
+      lanes <- into joined (BS.take whole inner)
+      pure Summing {lanes, added = size, rest = BS.copy (BS.drop whole inner)}
+  where
+    into lanes stripesOf = unsafeUseAsCStringLen stripesOf (\(start, size) -> stripes (castPtr start) size lanes)
+
+-- | The checksum of the bytes added.
+checksumSoFar :: Summing -> IO Checksum
+checksumSoFar summing =
+  unsafeUseAsCStringLen summing.rest (\(start, size) -> finish summing.lanes summing.added (castPtr start) size)
 
 -- | The bytes read at once: a multiple of 'stripe'.
 piece :: Int

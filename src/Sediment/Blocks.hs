@@ -54,6 +54,8 @@ module Sediment.Blocks
     Packing,
     noBlocks,
     packRecords,
+    packRising,
+    lastKeyOf,
     packed,
 
     -- * Writing record by record
@@ -76,12 +78,14 @@ import Data.Word (Word8)
 import Foreign.ForeignPtr (ForeignPtr, withForeignPtr)
 import Foreign.Marshal.Utils (copyBytes)
 import Foreign.Ptr (Ptr, castPtr, plusPtr)
+import Sediment.Checksum (Checksum, Summing, addBytes, checksumSoFar, noBytes)
 import Sediment.File (File (..))
+import Sediment.Key (compareAt, soughtKey)
 import Sediment.Manifest.Typed (Form (..))
 import Sediment.Parallel (pooled)
 import Sediment.Run
 import Sediment.RunRecord (runRecordSize)
-import Sediment.Zstd (compressed, decompressInto, decompressed, plainSize)
+import Sediment.Zstd (compressedAll, decompressInto, decompressed, plainSize)
 import System.IO (BufferMode (NoBuffering), Handle, IOMode (WriteMode), hClose, hSetBuffering, openBinaryFile)
 
 -- * Reading
@@ -192,17 +196,69 @@ noBlocks keySize = Packing {keySize, entries = noEntries, written = 0, open = BS
 -- next bytes of its file. The records are in key order, after those before
 -- them: records that are not, or not whole, are thrown as an error.
 packRecords :: Int -> (ByteString -> IO ()) -> Packing -> ByteString -> IO Packing
-packRecords cores write packing records
+packRecords cores write packing = packCut startsOf cores write packing
+  where
+    startsOf bytes = do
+      table <- addRecords packing.keySize bytes (noRecords packing.keySize) >>= firstKeys
+      pure [(spanOf table block (block + 1)).offset | block <- [0 .. keysBlockCount table - 1]]
+
+-- | 'packRecords' for a base tier, on one core: the keys must rise
+-- strictly, and each value must have a byte. It walks the records with no
+-- value of the heap for each. A string after the first is copied to follow
+-- the block that is open, so large strings are best.
+packRising :: (ByteString -> IO ()) -> Packing -> ByteString -> IO Packing
+packRising write packing = packCut (risingStarts packing.keySize) 1 write packing
+
+-- | Where the blocks of whole records start in these bytes, for keys that
+-- rise strictly and values that are not empty, or why they are not that.
+-- With such keys a block ends before the record that would take it past
+-- 'blockSize', as in "Sediment.Run".
+risingStarts :: Int -> ByteString -> Either String [Int]
+risingStarts keySize bytes
+  | BS.null bytes = Right []
+  | otherwise = go (-1) 0 0 [0]
+  where
+    -- The record before, the next one, and the start of its block
+    go :: Int -> Int -> Int -> [Int] -> Either String [Int]
+    go !before !at !start starts
+      | at >= BS.length bytes = Right (reverse starts)
+      | size <= keySize || size > BS.length bytes - at =
+          Left ("the record at " <> show at <> " of a string of records is not whole")
+      | size == keySize + 1 =
+          Left ("the key " <> show (keyAt at) <> " has an empty value: a base tier keeps no deletion")
+      | before >= 0 && compareAt keySize bytes at (soughtKey (keyAt before)) /= GT =
+          Left ("the key " <> show (keyAt at) <> " is not above the key before it")
+      | at + size - start > blockSize && at > start = go at (at + size) at (at : starts)
+      | otherwise = go at (at + size) start starts
+      where
+        size = runRecordSize keySize bytes at
+    keyAt at = BS.take keySize (BS.drop at bytes)
+
+-- | The key of the last record added, if there is one.
+lastKeyOf :: Packing -> Maybe ByteString
+lastKeyOf packing
+  | BS.null packing.open = Nothing
+  | otherwise = Just (go 0)
+  where
+    go at
+      | next >= BS.length packing.open = BS.copy (BS.take packing.keySize (BS.drop at packing.open))
+      | otherwise = go next
+      where
+        next = at + runRecordSize packing.keySize packing.open at
+
+-- | Adds whole records to a run, with what gives the starts of the blocks
+-- of a string of records, the first at 0.
+packCut :: (ByteString -> Either String [Int]) -> Int -> (ByteString -> IO ()) -> Packing -> ByteString -> IO Packing
+packCut startsOf cores write packing records
   | BS.null records = pure packing
   | otherwise = do
       -- The open block starts at 0, so the cuts are those of the whole file
       let bytes = if BS.null packing.open then records else packing.open <> records
-      table <- orBroken (addRecords packing.keySize bytes (noRecords packing.keySize) >>= firstKeys)
-      let last' = keysBlockCount table - 1
-          bytesOf place = BS.take place.size (BS.drop place.offset bytes)
-      after <- writeBlocks cores write packing [bytesOf (spanOf table block (block + 1)) | block <- [0 .. last' - 1]]
+      starts <- orBroken (startsOf bytes)
+      let blocks = zipWith (\from to -> BS.take (to - from) (BS.drop from bytes)) starts (drop 1 starts)
+      after <- writeBlocks cores write packing blocks
       -- A copy: it is a part of the string of all these records
-      let !open = BS.copy (bytesOf (spanOf table last' (last' + 1)))
+      let !open = BS.copy (BS.drop (last starts) bytes)
       pure $! after {open}
 
 -- | A table being built with the records of these bytes added, walked by
@@ -222,16 +278,22 @@ addRecords keySize bytes = go 0
 writeBlocks :: Int -> (ByteString -> IO ()) -> Packing -> [ByteString] -> IO Packing
 writeBlocks _ _ packing [] = pure packing
 writeBlocks cores write packing blocks = do
-  frames <- pooled cores blocks compressed
-  write (BS.concat frames)
+  frames <- pooled cores (groupsOf blocks) compressedAll
+  mapM_ (write . fst) frames
   -- Now, not later: the caller may write over the memory of the blocks
-  pure $! foldl' add packing (zip blocks frames)
+  pure $! foldl' add packing (zip blocks (concatMap snd frames))
   where
-    add before (block, frame) =
+    add before (block, size) =
       before
         { entries = addEntry (BS.take before.keySize block) before.written before.entries,
-          written = before.written + BS.length frame
+          written = before.written + size
         }
+    -- So many blocks are compressed and written as one string: 256 kB for
+    -- the cores to share, or 4 MB on one core, as many threads that write
+    -- small strings to one file wait for each other
+    groupsOf [] = []
+    groupsOf some = let (group, rest) = splitAt many some in group : groupsOf rest
+    many = if cores > 1 then 64 else 1024
 
 -- | Writes the last block of a run, and gives the table of the file.
 packed :: (ByteString -> IO ()) -> Packing -> IO FirstKeys
@@ -248,7 +310,9 @@ data BlockWriter = BlockWriter
   { handle :: !Handle,
     cores :: !Int,
     batch :: !(IORef Batch),
-    packing :: !(IORef Packing)
+    packing :: !(IORef Packing),
+    -- | the checksum of the bytes written
+    summing :: !(IORef Summing)
   }
 
 -- | Records in memory: so many bytes of the memory are taken.
@@ -270,7 +334,9 @@ openBlockWriter :: FilePath -> Int -> IO BlockWriter
 openBlockWriter path keySize = do
   handle <- openBinaryFile path WriteMode
   hSetBuffering handle NoBuffering
-  BlockWriter handle <$> getNumCapabilities <*> (newBatch >>= newIORef) <*> newIORef (noBlocks keySize)
+  cores <- getNumCapabilities
+  batch <- newBatch >>= newIORef
+  BlockWriter handle cores batch <$> newIORef (noBlocks keySize) <*> newIORef noBytes
 
 -- | Writes the next record: its bytes, whole, its key above those before.
 -- What is wrong with records is thrown here or by 'closeBlockWriter'.
@@ -299,16 +365,21 @@ flush writer = do
   writeIORef writer.batch batch {taken = 0}
 
 pack :: BlockWriter -> ByteString -> IO ()
-pack writer records =
-  readIORef writer.packing
-    >>= \before ->
-      packRecords writer.cores (BS.hPut writer.handle) before records
-        >>= writeIORef writer.packing
+pack writer records = do
+  before <- readIORef writer.packing
+  packRecords writer.cores (writeSummed writer) before records >>= writeIORef writer.packing
 
--- | Writes what is left, closes the file, and gives its table.
-closeBlockWriter :: BlockWriter -> IO FirstKeys
+-- | Writes the next bytes of the file, and adds them to its checksum.
+writeSummed :: BlockWriter -> ByteString -> IO ()
+writeSummed writer bytes = do
+  BS.hPut writer.handle bytes
+  readIORef writer.summing >>= (`addBytes` bytes) >>= writeIORef writer.summing
+
+-- | Writes what is left, closes the file, and gives its table and its
+-- checksum.
+closeBlockWriter :: BlockWriter -> IO (FirstKeys, Checksum)
 closeBlockWriter writer = do
   flush writer
-  table <- readIORef writer.packing >>= packed (BS.hPut writer.handle)
+  table <- readIORef writer.packing >>= packed (writeSummed writer)
   hClose writer.handle
-  pure table
+  (,) table <$> (readIORef writer.summing >>= checksumSoFar)

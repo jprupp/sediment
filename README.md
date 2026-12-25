@@ -82,7 +82,9 @@ An index has two checksums (`.idx` and `.dir`), a run has two (`.run` and
 `.keys`).
 
 - **Covered:** the `.idx`, `.dir`, `.run` and `.keys` files. The checksum is
-  taken when the file is written, once it is closed and before it is synced.
+  taken when the file is written. The first build (`Sediment.Build`) makes it of
+  the bytes as it writes them; a fold or a join reads the new file once, before
+  it is synced.
 - **Not covered:** arrays and slots (a fold changes them in place), the undo
   list, and damage in memory before a file is written. A checksum finds a file
   that changed after it was written; it does not find a wrong value that was
@@ -169,6 +171,7 @@ example folder = do
 | `Sediment.Seeded` | SipHash-2-4 under a random seed, in Haskell (`keyed`, and `keyed128` with 128 bits of output): keys that others can choose go through it before an index cuts them (`Seeded` in `HashIndex`). |
 | `Sediment.Run` | A sorted run: records that start with a key of one size, in blocks of 4 kB at most, and the first key of each block in memory, so that a key takes one read. |
 | `Sediment.Blocks` | The file of a run: its blocks compressed, read and written. |
+| `Sediment.RunParts` | The files of a run written by several tasks at once, each a part of its records, with the checksums made meanwhile. |
 | `Sediment.Zstd` | One block compressed with zstd, and read back, with contexts that are used again. |
 | `Sediment.Key` | A key compared with the keys inside a string of records, eight bytes at a time, and the search of sorted records for a key. |
 | `Sediment.Packed` | Records of one size sorted in memory: the tip layer of haskoin-indexer, which is not the recent layer of the handle. |
@@ -179,12 +182,12 @@ example folder = do
 | `Sediment.Join` | What a join of a run needs: the base and the recent tier cut at the same keys, and the parts merged by several threads. |
 | `Sediment.Manifest` | The manifest: lines of words, a version, and the checks of its lines. Its rename is the commit. |
 | `Sediment.Manifest.Typed` | The manifest of a folder as a value, version 4: generation, seed, step, and every array, slots table, index and run with its files, counts and checksums. |
-| `Sediment.Checksum` | XXH64 of a file, read in pieces (about 1 MiB of memory). |
+| `Sediment.Checksum` | XXH64 of a file, read in pieces (about 1 MiB of memory), or of bytes added as they are written. |
 | `Sediment.Verify` | `verify`: checks every checksummed file of a folder against its manifest. `checkFile` checks one. |
 | `Sediment.File`, `Sediment.CacheFirst` | Files read at a place with `pread`, from the page cache first and from the drive only when needed. Never `mmap`. |
 | `Sediment.Parallel` | Many reads at once, with the reads already in memory done in the thread of the caller. |
 | `Sediment.Drive` | Durable writes, renames and syncs. |
-| `Sediment.Build` | The first build of a folder from nothing, in bulk, with its threads; `commit` writes the manifest. |
+| `Sediment.Build` | The first build of a folder from nothing, in bulk, with its threads (`addRunParts` for a large run); `commit` writes the manifest. |
 | `Sediment.Buckets`, `Sediment.Tasks` | The bucket files and the worker threads of a build. |
 | `Sediment.Lock`, `Sediment.Names` | `writer.lock` of the one writer, and the names of the files of a folder. |
 | `Sediment.Sort` | A sort of fixed-size records by a key at an offset, in C. |
