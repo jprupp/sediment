@@ -97,6 +97,7 @@ module Sediment.Run
     firstKeys,
     fixedKeys,
     concatKeys,
+    movedKeys,
 
     -- * A table from its entries
     Entries,
@@ -400,17 +401,24 @@ concatKeys keySize parts = do
   unless (all (\part -> part.keySize == keySize) parts) (Left "the parts of a sorted file have keys of several sizes")
   unless (and (zipWith (<) (map snd limits) (map fst (drop 1 limits)))) $
     Left "the parts of a sorted file are not in the order of their keys"
-  checkEnd end
-  pure FirstKeys {keySize, entries = BS.concat (zipWith moved starts parts), end}
+  entries <- BS.concat <$> sequence (zipWith movedKeys starts parts)
+  pure FirstKeys {keySize, entries, end = last starts}
   where
     starts = scanl (+) 0 [part.end | part <- parts]
-    end = last starts
-    -- The entries of a part that starts at this offset of the file
-    moved 0 part = part.entries
-    moved start part = run (foldMap (\block -> entry (entryKey part block) (start + entryOffset part block)) [0 .. keysBlockCount part - 1])
     -- The first keys of the first and of the last block of each part
     -- that has a block
     limits = [(entryKey part 0, entryKey part (keysBlockCount part - 1)) | part <- parts, keysBlockCount part > 0]
+
+-- | The entries of a part that starts at this offset of its file: its piece
+-- of the stored table of the file ('storedKeys'). Refused: a part that ends
+-- at 256 TB or later.
+movedKeys :: Int -> FirstKeys -> Either String ByteString
+movedKeys start part = moved <$ checkEnd (start + part.end)
+  where
+    moved
+      | start == 0 = part.entries
+      | otherwise = run (foldMap movedEntry [0 .. keysBlockCount part - 1])
+    movedEntry block = entry (entryKey part block) (start + entryOffset part block)
 
 -- | Where the table of a file stands between two parts of its records:
 -- how many bytes the records before take, and where the last block

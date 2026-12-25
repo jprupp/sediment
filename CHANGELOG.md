@@ -15,6 +15,10 @@ and this project adheres to the
   a lookup is still one read. The manifest is version 4. A folder of version 3
   opens, with no new build: each fold or join writes the new tier compressed. A
   program that knows only version 3 refuses the folder after that.
+- `Sediment.Build` makes the checksums of its files as it writes them, and reads
+  no file back.
+- `closeBlockWriter` gives the checksum of the file with its table.
+  `Sediment.Zstd.compressedAll`, of many blocks at once, replaces `compressed`.
 - `joinAbove` counts the bytes of the file of the recent tier, compressed.
 - `RunEntry` and `RunFile` have a `form`: `Plain` or `Zstd`. `RunFile` is of
   `Sediment.Blocks`, and `Sediment.Handle` gives it as before.
@@ -28,6 +32,12 @@ and this project adheres to the
 
 ### Added
 
+- `Sediment.Build.addRunParts`: a run written from parts that several tasks make,
+  compress and write at once (`Sediment.RunParts`), with its checksums made
+  meanwhile. It reads as one of `addRun`.
+- `Sediment.Checksum`: `noBytes`, `addBytes` and `checksumSoFar`, the checksum of a
+  file that is being written. `Sediment.Run.movedKeys`: a piece of a table of
+  first keys, for the place of its part in the file.
 - Checksums: the manifest is version 3. Each file that is never changed once
   written (`.idx`, `.dir`, `.run`, `.keys`) has an XXH64 in the manifest
   (`Sediment.Checksum`), taken when the file is written. A fold or a join checks

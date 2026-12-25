@@ -18,7 +18,7 @@
 -- at once, about one for each core. A context that an exception keeps from
 -- the list is freed by the garbage collector.
 module Sediment.Zstd
-  ( compressed,
+  ( compressedAll,
     decompressed,
     decompressInto,
     plainSize,
@@ -35,7 +35,7 @@ import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.Word (Word8)
 import Foreign.C.Types (CSize)
 import Foreign.ForeignPtr (FinalizerPtr, ForeignPtr, newForeignPtr, withForeignPtr)
-import Foreign.Ptr (Ptr)
+import Foreign.Ptr (Ptr, plusPtr)
 import System.IO.Unsafe (unsafePerformIO)
 
 -- | The level of compression: 1. On 2 GiB of the addresses and of the
@@ -44,14 +44,24 @@ import System.IO.Unsafe (unsafePerformIO)
 level :: Int
 level = 1
 
--- | The frame of these bytes.
-compressed :: ByteString -> IO ByteString
-compressed bytes =
-  withContext compressors (Zstd.checkAlloc "ZSTD_createCCtx" Zstd.createCCtx) Zstd.p_freeCCtx $ \context ->
-    unsafeUseAsCStringLen bytes $ \(from, size) -> do
-      room <- Zstd.compressBound (fromIntegral size)
-      BI.createAndTrim (fromIntegral room) $ \to ->
-        Zstd.compressCCtx context to room from (fromIntegral size) (fromIntegral level) >>= checked
+-- | The frames of these strings, one after the other, and the size of each.
+-- They are made at their places in one memory, with one context: a string
+-- of its own for each block would be 8 kB for the garbage collector, and
+-- the cores would wait for each other at the list of contexts.
+compressedAll :: [ByteString] -> IO (ByteString, [Int])
+compressedAll strings =
+  withContext compressors (Zstd.checkAlloc "ZSTD_createCCtx" Zstd.createCCtx) Zstd.p_freeCCtx $ \context -> do
+    room <- fromIntegral . sum <$> mapM (Zstd.compressBound . fromIntegral . BS.length) strings
+    BI.createAndTrim' room $ \to -> do
+      let go !at sizes = \case
+            [] -> pure (0, at, reverse sizes)
+            bytes : rest -> do
+              size <- unsafeUseAsCStringLen bytes $ \(from, count) -> do
+                let left = fromIntegral (room - at)
+                Zstd.compressCCtx context (to `plusPtr` at) left from (fromIntegral count) (fromIntegral level)
+                  >>= checked
+              go (at + size) (size : sizes) rest
+      go 0 [] strings
 
 -- | The bytes that a frame was made from, or that several frames one
 -- after the other were, given the size of each frame.
