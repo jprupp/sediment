@@ -48,7 +48,7 @@ import Sediment.Allocated (allocatedFor)
 import Sediment.Folder (withFolder)
 import Sediment.Handle
 import Sediment.HashIndex qualified as HashIndex
-import Sediment.Manifest.Typed (formatName, formatVersion)
+import Sediment.Manifest.Typed (Form (..), formatName, formatVersion)
 import Sediment.Schema
 import Sediment.Seeded (keyed, newSeed, seedFromBytes)
 import Sediment.Slots (UndoList (..), encodeUndo)
@@ -507,6 +507,7 @@ baseContents =
           [ ("last", [[(BS.pack [0, 0], "a"), (BS.pack [0, 2], "b")], [(BS.pack [0, 2], "")]]),
             ("acts", [[(BS.pack [0, 1], "Sx"), (BS.pack [0, 1], "Ay")], [(BS.pack [0, 1], "Az"), (BS.pack [1, 1], "Sk")]])
           ],
+      runForm = Zstd,
       manifestTags = [("a", "old"), ("b", "old")]
     }
 
@@ -748,6 +749,7 @@ genContents = do
   ids <- tiers $ (\i p -> (idKey i, BS.pack [fromIntegral i, p])) <$> choose (0, length idKeys - 1) <*> arbitrary
   lasts <- tiers $ (,) <$> elements runKeys <*> frequency [(1, pure ""), (3, BS.singleton <$> arbitrary)]
   acteds <- tiers $ (,) <$> elements runKeys <*> elements ["", "Sa", "Ab", "Sc", "Ad"]
+  runForm <- elements [Zstd, Plain]
   tags <- Map.toList . Map.fromList <$> short ((,) <$> elements tagKeys <*> elements ["x", "y"])
   pure
     Contents
@@ -756,6 +758,7 @@ genContents = do
         slotRecords = Map.fromList [("sp", sp), ("tq", tq)],
         indexEntries = Map.fromList [("ids", ids)],
         runRecords = Map.fromList [("last", lasts), ("acts", acteds)],
+        runForm,
         manifestTags = tags
       }
   where

@@ -19,7 +19,7 @@ which serves the Bitcoin block chain from it. It knows nothing of Bitcoin.
 | layer | The newest steps, in memory only. A push adds a step to it, a rollback takes steps off it. Nothing is written to the drive for either. |
 | settled | In the files. The manifest names the newest settled step; the layer holds the steps above it. |
 | fold | The upkeep that writes the oldest steps of the layer to the files, once the layer holds `keep + foldEvery` steps, so that `keep` stay. A reorganisation deeper than `keep` steps cannot be undone: build the store again. |
-| join | The upkeep that merges the small recent tier of a keyed table into a new base, once it passes `joinAbove` bytes. |
+| join | The upkeep that merges the small recent tier of a keyed table into a new base, once the file of that tier passes `joinAbove` bytes. |
 | table | A named set of records in a folder. There are four kinds: *arrays* (records of one size, only ever added), *slots* (records of one size, added empty and filled once), *indexes* (a key gives a few candidate records) and *runs* (records sorted by a key of one size). |
 | tier | A keyed table (an index or a run) has two: a large *base*, written by the first build and by a join, and a small *recent* tier, written again by each fold. |
 | generation | A number in the manifest that rises with each commit. The files of an index or a run carry the generation that wrote them, as in `txids.397.idx`. |
@@ -30,7 +30,7 @@ which serves the Bitcoin block chain from it. It knows nothing of Bitcoin.
 
 ## The manifest
 
-The file `manifest` in the folder is text: a first line `sediment-manifest 3`,
+The file `manifest` in the folder is text: a first line `sediment-manifest 4`,
 then one line for each fact, then a line `end`. A writer makes the next one as
 `manifest.new`, syncs it and renames it over `manifest`. These lines are
 written in this order (a reader takes them in any order):
@@ -44,23 +44,38 @@ written in this order (a reader takes them in any order):
 | `array NAME FILE RECORD-SIZE COUNT` | An array. |
 | `slots NAME FILE RECORD-SIZE stamp STAMP-SIZE COUNT bound BOUND` | A table of slots. |
 | `index NAME TIER INDEX-FILE DIRECTORY-FILE BUCKET-BITS FINGERPRINT PAYLOAD COUNT INDEX-CHECKSUM DIRECTORY-CHECKSUM [seeded]` | One tier of an index. |
-| `run NAME TIER FILE KEYS-FILE KEY-SIZE COUNT CHECKSUM KEYS-CHECKSUM` | One tier of a run. |
+| `run NAME TIER FILE KEYS-FILE KEY-SIZE COUNT CHECKSUM KEYS-CHECKSUM [zstd]` | One tier of a run. The count is the bytes of its file; `zstd` says that its blocks are compressed. |
 | `tag KEY VALUE` | A word that the user of the folder keeps with it. |
 
 The file names are `NAME.arr`, `NAME.slt`, `NAME.G.idx` with `NAME.G.dir`, and
 `NAME.G.run` with `NAME.G.keys`, where `G` is the generation. A name is made of
 ASCII letters, digits, `-` and `_`. A manifest with no `end`, a missing
 `generation`, `seed` or `keep` line, a line it does not know, a name twice or a
-number out of its range is refused, as is another version.
+number out of its range is refused, as is a version that is neither 4 nor 3.
+
+## Compressed runs
+
+The records of a run are cut into blocks of at most 4,096 bytes, and each block
+is compressed alone with zstd (level 1). The table of first keys, in memory, has
+the offset of each compressed block, so a lookup is still one search in memory
+and one read. On the runs of mainnet's addresses and coins the files take 59 %
+and 67 % of the space. A lookup whose block is on the drive takes up to
+a fifth longer (108 µs for 91 with the coins, 95 for 92 with the addresses); one
+whose block is in memory takes 5 to 9 µs in place of 2 to 3.
+
+A folder of version 3, whose runs are not compressed, opens and reads as
+before. Its first fold or join writes the manifest as version 4, and each new
+tier of a run compressed, so the base is compressed at its next join. A program
+that knows only version 3 then refuses the folder.
 
 ## Checksums
 
-The manifest is version 3. A file that is never changed once written has an
+A file that is never changed once written has an
 XXH64 in the manifest, in 16 digits of lower-case hex:
 
 ```
 index txids base txids.397.idx txids.397.dir 23 2 4 1468167077 91b1c4e80d2f7a36 0c5de2a9b8147f63 seeded
-run addresses base addresses.397.run addresses.397.keys 16 104000000000 7af3082c5de1946b 28c9b7f0461ea3d5
+run addresses base addresses.397.run addresses.397.keys 16 104000000000 7af3082c5de1946b 28c9b7f0461ea3d5 zstd
 ```
 
 An index has two checksums (`.idx` and `.dir`), a run has two (`.run` and
@@ -72,6 +87,7 @@ An index has two checksums (`.idx` and `.dir`), a run has two (`.run` and
   list, and damage in memory before a file is written. A checksum finds a file
   that changed after it was written; it does not find a wrong value that was
   written.
+- **Of what:** the bytes of the file, so of a run as it is compressed.
 - **When it is checked:** before a fold or a join reads old files to write new
   ones, and by `Sediment.Verify.verify`, which can run beside a running
   program. Never when the folder is opened, and never when a read is answered.
@@ -152,6 +168,8 @@ example folder = do
 | `Sediment.HashIndex` | A hash index: a key gives the few payloads whose fingerprints (2 bytes in a large index, more in a small one) match in its bucket. The directory of the buckets stays in memory. |
 | `Sediment.Seeded` | SipHash-2-4 under a random seed, in Haskell (`keyed`, and `keyed128` with 128 bits of output): keys that others can choose go through it before an index cuts them (`Seeded` in `HashIndex`). |
 | `Sediment.Run` | A sorted run: records that start with a key of one size, in blocks of 4 kB at most, and the first key of each block in memory, so that a key takes one read. |
+| `Sediment.Blocks` | The file of a run: its blocks compressed, read and written. |
+| `Sediment.Zstd` | One block compressed with zstd, and read back, with contexts that are used again. |
 | `Sediment.Key` | A key compared with the keys inside a string of records, eight bytes at a time, and the search of sorted records for a key. |
 | `Sediment.Packed` | Records of one size sorted in memory: the tip layer of haskoin-indexer, which is not the recent layer of the handle. |
 | `Sediment.Schema` | The tables of a folder (arrays, slots, indexes, runs with their `combine`) and the `Step` that one block adds to them. |
@@ -160,7 +178,7 @@ example folder = do
 | `Sediment.Fold` | What a fold shares with any store: a recent run written again from the one before it, and the removal of files that no manifest names. |
 | `Sediment.Join` | What a join of a run needs: the base and the recent tier cut at the same keys, and the parts merged by several threads. |
 | `Sediment.Manifest` | The manifest: lines of words, a version, and the checks of its lines. Its rename is the commit. |
-| `Sediment.Manifest.Typed` | The manifest of a folder as a value, version 3: generation, seed, step, and every array, slots table, index and run with its files, counts and checksums. |
+| `Sediment.Manifest.Typed` | The manifest of a folder as a value, version 4: generation, seed, step, and every array, slots table, index and run with its files, counts and checksums. |
 | `Sediment.Checksum` | XXH64 of a file, read in pieces (about 1 MiB of memory). |
 | `Sediment.Verify` | `verify`: checks every checksummed file of a folder against its manifest. `checkFile` checks one. |
 | `Sediment.File`, `Sediment.CacheFirst` | Files read at a place with `pread`, from the page cache first and from the drive only when needed. Never `mmap`. |

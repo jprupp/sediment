@@ -286,7 +286,8 @@ commit folder generation = do
                     keySize = 4,
                     count = 1,
                     checksum = sumOf ".run",
-                    keysChecksum = sumOf ".keys"
+                    keysChecksum = sumOf ".keys",
+                    form = Plain
                   }
               ],
             tags = []

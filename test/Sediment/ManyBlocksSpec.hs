@@ -27,6 +27,7 @@ import Sediment.File (File (..))
 import Sediment.Folder (withFolder)
 import Sediment.Handle
 import Sediment.HandleSpec (pushed, rolledBack, withOpen)
+import Sediment.Manifest.Typed (Form (..))
 import Sediment.Run (Span (..), blockOf, blockSize, cutsOf, keysEnd)
 import Sediment.Schema
 import Sediment.Seeded (newSeed)
@@ -42,8 +43,9 @@ spec = do
   describe "runs of many blocks" $
     modifyMaxSuccess (const 4) $
       forM_ [8, 10, 32] $ \keySize ->
-        prop ("read as a map, with keys of " <> show keySize <> " bytes") $
-          forAllBlind (genTiers keySize) (readAsMap keySize)
+        prop ("read as a map, with keys of " <> show keySize <> " bytes, compressed and as before") $
+          forAllBlind (genTiers keySize) $
+            \tiers -> conjoin [readAsMap form keySize tiers | form <- [Zstd, Plain]]
   describe "the first read of a new layer" $
     it "does no work that a push, a rollback or a fold left" $
       withFolder $ \folder ->
@@ -141,12 +143,18 @@ spec = do
 
 -- | A view of a folder with a base tier of so many records and a recent
 -- tier of one record, of their largest key, each with the same value; and
--- the table.
+-- the table. The runs are plain, so that the sizes of the blocks in the
+-- file are those of the records.
 withTiers :: Int -> ByteString -> (View -> RunTable -> IO ()) -> IO ()
 withTiers size value act = withFolder $ \folder -> do
   seed <- newSeed
   let records = [(keyOf 10 n, value) | n <- [0 .. size - 1]]
-      contents = emptyContents {settledStep = Just (StepId 9 "settled"), runRecords = Map.fromList [("run", [records, take 1 (reverse records)])]}
+      contents =
+        emptyContents
+          { settledStep = Just (StepId 9 "settled"),
+            runRecords = Map.fromList [("run", [records, take 1 (reverse records)])],
+            runForm = Plain
+          }
       options = Options {keep = 100, foldEvery = 144, joinAbove = 1000000000}
   _ <- writeFolder folder (schemaOf 10) options.keep seed contents
   withOpen folder (schemaOf 10) options $ \sediment -> withView sediment $ \view ->
@@ -169,6 +177,7 @@ withRanges change view = View {opened = view.opened {shut = view.opened.shut, ru
     through tier run =
       RunFile
         { keys = run.keys,
+          form = run.form,
           file = File {size = run.file.size, range = \from size -> change tier from size run.file},
           into = \room from size -> do
             bytes <- change tier from size run.file
@@ -190,10 +199,15 @@ data Tiers = Tiers
 -- tier may have, and just below and above the first and the last key of
 -- each block of each file. 'finds' is asked for all of them at once, by
 -- several threads on the same view, with keys of other sizes between them.
-readAsMap :: Int -> Tiers -> Property
-readAsMap keySize tiers = ioProperty . withFolder $ \folder -> do
+readAsMap :: Form -> Int -> Tiers -> Property
+readAsMap form keySize tiers = ioProperty . withFolder $ \folder -> do
   seed <- newSeed
-  let contents = emptyContents {settledStep = Just (StepId 9 "settled"), runRecords = Map.fromList [("run", [tiers.base, tiers.recent])]}
+  let contents =
+        emptyContents
+          { settledStep = Just (StepId 9 "settled"),
+            runRecords = Map.fromList [("run", [tiers.base, tiers.recent])],
+            runForm = form
+          }
       options = Options {keep = 100, foldEvery = 144, joinAbove = 1000000000}
       model = modelOf tiers
   _ <- writeFolder folder (schemaOf keySize) options.keep seed contents

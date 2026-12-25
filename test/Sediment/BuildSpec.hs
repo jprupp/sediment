@@ -18,6 +18,7 @@ import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (sort)
 import Data.Word (Word64, Word8)
 import Sediment.Array (recordsAt)
+import Sediment.Blocks (RunFile (..), readBlocks)
 import Sediment.Build
 import Sediment.File (bytesFile)
 import Sediment.Folder (withFolder)
@@ -25,11 +26,12 @@ import Sediment.HashIndex (HashIndex (..), HashLayout (..), KeyCut (..), bucketB
 import Sediment.Lock (LockFailure (..))
 import Sediment.Manifest (fileNameText)
 import Sediment.Manifest.Typed (IndexEntry (..), Manifest (..), RunEntry (..), SlotsEntry (..), Tier (..), decodeManifest, namedFiles)
-import Sediment.Run (FirstKeys, Span (..), blockOf, loadKeys)
+import Sediment.Run (blockNumber, loadKeys)
 import Sediment.RunRecord (runRecordAt)
 import Sediment.Schema (ArraySpec (..), IndexSpec (..), Name, RunSpec (..), Schema (..), SlotSpec (..), StepId (..))
 import Sediment.Slots (readSlots, slotShape)
 import Sediment.Verify (Verified (..), verify)
+import Sediment.Written (runInMemory)
 import System.Directory (createDirectory, doesFileExist, listDirectory, removeFile)
 import System.FilePath ((</>))
 import Test.Hspec
@@ -61,10 +63,11 @@ spec = do
         found `shouldBe` replicate (length keys) True
       -- The run: each key from the block that its table gives
       [run] <- pure manifest.runs
-      runBytes <- BS.readFile (folder </> "addresses.0.run")
+      stored <- BS.readFile (folder </> "addresses.0.run")
       Right table <- loadKeys 3 (fromIntegral run.count) <$> BS.readFile (folder </> "addresses.0.keys")
-      forM_ runRecords $ \(key, value) -> valueIn table runBytes key `shouldBe` Right (Just value)
-      valueIn table runBytes "\0\0\1" `shouldBe` Right Nothing
+      let addresses = runInMemory run.form (stored, table)
+      forM_ runRecords $ \(key, value) -> valueIn addresses key `shouldReturn` Just value
+      valueIn addresses "\0\0\1" `shouldReturn` Nothing
     it "writes the seed of its builder in the manifest" $ withFolder $ \temporary -> do
       let folder = temporary </> "store"
       inputs <- txidInputs temporary
@@ -366,10 +369,10 @@ lookups folder entry cut keys = do
 
 -- | The value of a key in a run, from the one block that its table
 -- gives, as the handle reads it.
-valueIn :: FirstKeys -> ByteString -> ByteString -> Either String (Maybe ByteString)
-valueIn table bytes key = case blockOf table key of
-  Nothing -> Right Nothing
-  Just block -> walk (BS.take block.size (BS.drop block.offset bytes)) 0
+valueIn :: RunFile -> ByteString -> IO (Maybe ByteString)
+valueIn run key = case blockNumber run.keys key of
+  Nothing -> pure Nothing
+  Just block -> readBlocks run block (block + 1) >>= \records -> either fail pure (walk records 0)
   where
     walk part at
       | at >= BS.length part = Right Nothing
