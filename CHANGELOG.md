@@ -19,7 +19,8 @@ and this project adheres to the
   no file back.
 - `Sediment.Build.addRunParts` has one thread that writes the parts in their
   order, beside the tasks that make them. A task no longer waits for the drive or
-  for the part before its own.
+  for the part before its own. The parts that wait for that thread are in memory
+  of the C heap, so they take no more than the memory that the caller gives.
 - `Sediment.Build.addIndex` and `addIndexWith` take a count of tasks and the
   memory that they share, and build the index on those tasks
   (`Sediment.IndexParts`). The files have the same bytes as before, for any count
