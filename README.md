@@ -171,7 +171,7 @@ example folder = do
 | `Sediment.Seeded` | SipHash-2-4 under a random seed, in Haskell (`keyed`, and `keyed128` with 128 bits of output): keys that others can choose go through it before an index cuts them (`Seeded` in `HashIndex`). |
 | `Sediment.Run` | A sorted run: records that start with a key of one size, in blocks of 4 kB at most, and the first key of each block in memory, so that a key takes one read. |
 | `Sediment.Blocks` | The file of a run: its blocks compressed, read and written. |
-| `Sediment.RunParts` | The files of a run written by several tasks at once, each a part of its records, with the checksums made meanwhile. |
+| `Sediment.RunParts` | The files of a run made by several tasks at once, each a part of its records, and written in order by one thread, with the checksums made meanwhile. |
 | `Sediment.IndexParts` | The file of a hash index written by several tasks at once, from files of its records in any order, within a given memory. |
 | `Sediment.Zstd` | One block compressed with zstd, and read back, with contexts that are used again. |
 | `Sediment.Key` | A key compared with the keys inside a string of records, eight bytes at a time, and the search of sorted records for a key. |

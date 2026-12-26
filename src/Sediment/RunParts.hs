@@ -9,34 +9,37 @@
 -- Stability   : experimental
 -- Portability : POSIX
 --
--- The two files of a sorted run, written by several tasks at once, each a
--- part of the records, with their checksums made meanwhile.
+-- The two files of a sorted run, made by several tasks at once, each a
+-- part of the records, and written by one thread, with their checksums
+-- made meanwhile.
 --
--- == A part
+-- == The tasks and the writer
 --
 -- The parts are in the order of their keys, such as the buckets of a
 -- build. A task makes the records of its part, cuts them in blocks and
--- compresses them, all beside the other tasks ("Sediment.Blocks"). Two
--- things go from each part to the next, in the order of the file:
+-- compresses them, all beside the other tasks ("Sediment.Blocks"), and
+-- then goes on to the next part that no task has. One thread more, the
+-- writer, takes the parts that are made in the order of the file: it
+-- writes the bytes of each, and adds them to the checksums of the two
+-- files, which take the bytes in their order. Nothing is read back.
 --
--- 1. The place: where the next part starts in the two files, and the last
---    key so far. A task passes it on as soon as it has compressed its part
---    and knows its size, and then writes at its own place, beside the
---    others.
--- 2. The checksums of the two files up to there. XXH64 takes the bytes in
---    their order and cannot be put together from parts. So each task waits
---    for the checksums up to its part, adds its own bytes, which it still
---    has in memory, and passes them on. Nothing is read back.
+-- So a task never waits for the drive, nor for the part before its own:
+-- what is made waits in memory for the writer.
 --
 -- A block starts at each part, so the last block of a part may be short.
 -- The records and the reads are those of a file written in one go.
 --
+-- Rejected: a writer in each task, which passed the place and the
+-- checksums from each part to the next. One write that the drive held up
+-- stopped all the tasks after it: a third of their time in the first
+-- build of a store of Bitcoin.
+--
 -- == Why no task waits for ever
 --
 -- The tasks take the parts in their order ("Sediment.Tasks"), and get the
--- memory of a part in that order too. So a part only waits for parts that
--- have a task and their memory, and the first of those waits for none.
--- When a task fails, the others are stopped, and the call throws its error
+-- memory of a part in that order too. So the part that the writer waits
+-- for has its memory before every part after it, and ends. When a task or
+-- the writer fails, the others are stopped, and the call throws its error
 -- once all of them have ended.
 --
 -- == The memory
@@ -45,7 +48,9 @@
 -- task the 1,024 blocks that it compresses at the moment: 4 MB, or more where
 -- a record is longer than a block. The garbage of the heap adds to it, as
 -- the options of the program let it. The caller says
--- what each part takes. The table of the whole run is never in memory.
+-- what each part takes to be made; a part that is made keeps only the
+-- bytes that it has for the writer, and gives the others back. The table
+-- of the whole run is never in memory.
 --
 -- == The writes to the drive
 --
@@ -59,8 +64,10 @@ module Sediment.RunParts
 where
 
 import Control.Applicative ((<|>))
-import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
-import Control.Monad (foldM, foldM_, forM_, when)
+import Control.Concurrent.Async (concurrently)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Exception (evaluate)
+import Control.Monad (foldM, foldM_, forM, forM_, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Unsafe (unsafeUseAsCStringLen)
@@ -69,7 +76,7 @@ import Foreign.Ptr (castPtr)
 import Sediment.Blocks (lastKeyOf, noBlocks, packRising, packed)
 import Sediment.Checksum (Checksum, Summing, addBytes, checksumSoFar, noBytes)
 import Sediment.Drive (startToDrive, withFd, writeAt)
-import Sediment.Run (keysBlockCount, keysEnd, movedKeys, storedKeys)
+import Sediment.Run (FirstKeys, keysBlockCount, keysEnd, movedKeys, storedKeys)
 import Sediment.Tasks (giveRoom, inThreads, newRoom, takeRoom)
 import System.Posix.IO (OpenMode (WriteOnly))
 import System.Posix.Types (Fd)
@@ -78,8 +85,8 @@ import System.Posix.Types (Fd)
 data RunPart = RunPart
   { -- | the bytes of memory that the part takes until it is written: those
     -- that the caller needs to make it, and those of its records again, for
-    -- the blocks that wait for their turn to be written: compressed, they
-    -- are seldom more than the records
+    -- the blocks that wait for the writer: compressed, they are seldom more
+    -- than the records
     memory :: !Int,
     -- | Makes the records and gives them to an action, in the order of their
     -- keys: whole records ("Sediment.RunRecord") one after the other, in one
@@ -89,16 +96,24 @@ data RunPart = RunPart
     records :: (ByteString -> IO ()) -> IO ()
   }
 
--- | What the tasks pass from each part to the next.
-data Turn = Turn
-  { place :: !(MVar Place),
-    sums :: !(MVar (Summing, Summing))
+-- | A part that a task has made, for the writer.
+data Made = Made
+  { -- | the blocks, in their order
+    pieces :: ![ByteString],
+    -- | the first keys of the blocks, with their places in the part
+    table :: !FirstKeys,
+    lastKey :: !(Maybe ByteString),
+    -- | the bytes of the memory of the parts that it still takes
+    held :: !Int
   }
 
--- | Where a part starts in the two files, and the last key before it.
-data Place = Place
-  { at :: !Int,
-    keysAt :: !Int,
+-- | What the writer has written: the bytes of the two files, their
+-- checksums, and the last key.
+data Written = Written
+  { size :: !Int,
+    keysSize :: !Int,
+    sums :: !Summing,
+    keysSums :: !Summing,
     lastKey :: !(Maybe ByteString)
   }
 
@@ -124,53 +139,58 @@ writeRunParts ::
 writeRunParts path keysPath keySize tasks memory parts = do
   forM_ [path, keysPath] (`BS.writeFile` BS.empty)
   room <- newRoom shared
-  first <- newTurn
-  putMVar first.place Place {at = 0, keysAt = 0, lastKey = Nothing}
-  putMVar first.sums (noBytes, noBytes)
-  nexts <- mapM (const newTurn) parts
-  let turns = first : nexts
-      end = last turns
-      admit (part, _, _) = takeRoom room (share part)
-  inThreads tasks (zip3 parts turns nexts) admit withFiles $ \files (part, turn, next) -> do
-    writePart files part turn next
-    giveRoom room (share part)
-  place <- takeMVar end.place
-  (records, keys) <- takeMVar end.sums
-  (,) place.at <$> ((,) <$> checksumSoFar records <*> checksumSoFar keys)
+  jobs <- forM parts $ \part -> (part,) <$> newEmptyMVar
+  ((), written) <-
+    concurrently
+      ( inThreads tasks jobs (takeRoom room . share . fst) ($ ()) $ \() (part, made) -> do
+          new <- make part
+          giveRoom room (share part - new.held)
+          putMVar made new
+      )
+      ( withFd path WriteOnly $ \file ->
+          withFd keysPath WriteOnly $ \keysFile ->
+            foldM (\before (_, made) -> takeMVar made >>= \new -> write file keysFile before new <* giveRoom room new.held) nothing jobs
+      )
+  (,) written.size <$> ((,) <$> checksumSoFar written.sums <*> checksumSoFar written.keysSums)
   where
     shared = max 1 memory
     share part = max 0 (min shared part.memory)
-    newTurn = Turn <$> newEmptyMVar <*> newEmptyMVar
-    withFiles thread =
-      withFd path WriteOnly $ \file ->
-        withFd keysPath WriteOnly $ \keysFile -> thread (file, keysFile)
-    writePart :: (Fd, Fd) -> RunPart -> Turn -> Turn -> IO ()
-    writePart (file, keysFile) part turn next = do
+    nothing = Written {size = 0, keysSize = 0, sums = noBytes, keysSums = noBytes, lastKey = Nothing}
+
+    make :: RunPart -> IO Made
+    make part = do
       -- The part compressed, the last piece first
-      made <- newIORef []
-      let keep piece = modifyIORef' made (piece :)
+      compressed <- newIORef []
+      let keep piece = modifyIORef' compressed (piece :)
       packing <- newIORef (noBlocks keySize)
       part.records $ \bytes -> readIORef packing >>= \before -> packRising keep before bytes >>= writeIORef packing
       done <- readIORef packing
       table <- packed keep done
-      pieces <- reverse <$> readIORef made
-      before <- takeMVar turn.place
+      pieces <- reverse <$> readIORef compressed
+      -- Evaluated now: the last block would be kept in memory for it
+      lastKey <- traverse evaluate (lastKeyOf done)
+      let bytes = keysEnd table + BS.length (storedKeys table)
+      pure $! Made {pieces, table, lastKey, held = min (share part) bytes}
+
+    write :: Fd -> Fd -> Written -> Made -> IO Written
+    write file keysFile before made = do
       -- The first key of the part must be above the last key before it
-      when (keysBlockCount table > 0 && maybe False (>= BS.take keySize (storedKeys table)) before.lastKey) $
+      when (keysBlockCount made.table > 0 && maybe False (>= BS.take keySize (storedKeys made.table)) before.lastKey) $
         broken "the first key of a part is not above the last key of the parts before it"
-      putMVar
-        next.place
-        Place
-          { at = before.at + keysEnd table,
-            keysAt = before.keysAt + BS.length (storedKeys table),
-            lastKey = lastKeyOf done <|> before.lastKey
+      keys <- either broken pure (movedKeys before.size made.table)
+      writePieces path file before.size made.pieces
+      writePieces keysPath keysFile before.keysSize [keys]
+      sums <- foldM addBytes before.sums made.pieces
+      keysSums <- addBytes before.keysSums keys
+      pure $!
+        Written
+          { size = before.size + keysEnd made.table,
+            keysSize = before.keysSize + BS.length keys,
+            sums,
+            keysSums,
+            lastKey = made.lastKey <|> before.lastKey
           }
-      keys <- either broken pure (movedKeys before.at table)
-      writePieces path file before.at pieces
-      writePieces keysPath keysFile before.keysAt [keys]
-      (records, tables) <- takeMVar turn.sums
-      both <- (,) <$> foldM addBytes records pieces <*> addBytes tables keys
-      putMVar next.sums both
+
     broken why = ioError (userError ("Sediment: a run: " <> why))
 
 -- | Writes strings one after the other from a place of a file, and has the
