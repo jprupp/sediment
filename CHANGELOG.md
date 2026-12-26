@@ -17,6 +17,9 @@ and this project adheres to the
   program that knows only version 3 refuses the folder after that.
 - `Sediment.Build` makes the checksums of its files as it writes them, and reads
   no file back.
+- `Sediment.Build.addRunParts` has one thread that writes the parts in their
+  order, beside the tasks that make them. A task no longer waits for the drive or
+  for the part before its own.
 - `Sediment.Build.addIndex` and `addIndexWith` take a count of tasks and the
   memory that they share, and build the index on those tasks
   (`Sediment.IndexParts`). The files have the same bytes as before, for any count

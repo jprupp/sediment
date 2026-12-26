@@ -27,7 +27,7 @@
 --     * a sorted run: 'addRun' gives an action that takes its records,
 --       in the order of their keys, and one that ends the run.
 --       'addRunParts' takes the records in parts, such as the buckets of
---       a build, and has several tasks make and write them at once: for a
+--       a build, and has several tasks make them at once: for a
 --       run of many gigabytes.
 --     * a hash index: 'addIndex' takes files of its records, a key and
 --       a payload each, in any order, and has several tasks build it.
