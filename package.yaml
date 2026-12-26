@@ -48,7 +48,7 @@ library:
     # The undo list of a fold
     - bytewise >= 0.1 && < 0.2
     # The threads that are in an attempt from memory
-    - containers >= 0.6 && < 0.8
+    - containers >= 0.6 && < 0.9
     - directory >= 1.3 && < 1.4
     - filepath >= 1.4 && < 1.6
     # The turns of the tasks of a build
@@ -87,7 +87,7 @@ tests:
       - filepath
       - sediment
       - hspec >= 2.7 && < 2.12
-      - QuickCheck >= 2.13 && < 2.18
+      - QuickCheck >= 2.13 && < 2.20
       - stm
       - text >= 2.0 && < 2.2
       - unix
