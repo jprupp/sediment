@@ -52,6 +52,12 @@
 -- bytes that it has for the writer, and gives the others back. The table
 -- of the whole run is never in memory.
 --
+-- The bytes that wait for the writer are in memory of the C heap, which the
+-- writer frees as soon as it has written them. Rejected: to leave them to
+-- the garbage collector, which lets the heap grow to twice what it held.
+-- With a drive slower than the tasks, gigabytes wait, and twice as many
+-- were taken.
+--
 -- == The writes to the drive
 --
 -- A write gives its bytes to the system, which would keep them until the
@@ -70,9 +76,13 @@ import Control.Exception (evaluate)
 import Control.Monad (foldM, foldM_, forM, forM_, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.ByteString.Internal qualified as BI
 import Data.ByteString.Unsafe (unsafeUseAsCStringLen)
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
-import Foreign.Ptr (castPtr)
+import Foreign.ForeignPtr (finalizeForeignPtr, newForeignPtr, withForeignPtr)
+import Foreign.Marshal.Alloc (finalizerFree, mallocBytes)
+import Foreign.Marshal.Utils (copyBytes)
+import Foreign.Ptr (castPtr, plusPtr)
 import Sediment.Blocks (lastKeyOf, noBlocks, packRising, packed)
 import Sediment.Checksum (Checksum, Summing, addBytes, checksumSoFar, noBytes)
 import Sediment.Drive (startToDrive, withFd, writeAt)
@@ -98,8 +108,9 @@ data RunPart = RunPart
 
 -- | A part that a task has made, for the writer.
 data Made = Made
-  { -- | the blocks, in their order
-    pieces :: ![ByteString],
+  { -- | the blocks, one after the other, in memory of the C heap
+    -- ('outsideHeap')
+    blocks :: !ByteString,
     -- | the first keys of the blocks, with their places in the part
     table :: !FirstKeys,
     lastKey :: !(Maybe ByteString),
@@ -166,11 +177,11 @@ writeRunParts path keysPath keySize tasks memory parts = do
       part.records $ \bytes -> readIORef packing >>= \before -> packRising keep before bytes >>= writeIORef packing
       done <- readIORef packing
       table <- packed keep done
-      pieces <- reverse <$> readIORef compressed
+      blocks <- outsideHeap . reverse =<< readIORef compressed
       -- Evaluated now: the last block would be kept in memory for it
       lastKey <- traverse evaluate (lastKeyOf done)
       let bytes = keysEnd table + BS.length (storedKeys table)
-      pure $! Made {pieces, table, lastKey, held = min (share part) bytes}
+      pure $! Made {blocks, table, lastKey, held = min (share part) bytes}
 
     write :: Fd -> Fd -> Written -> Made -> IO Written
     write file keysFile before made = do
@@ -178,9 +189,10 @@ writeRunParts path keysPath keySize tasks memory parts = do
       when (keysBlockCount made.table > 0 && maybe False (>= BS.take keySize (storedKeys made.table)) before.lastKey) $
         broken "the first key of a part is not above the last key of the parts before it"
       keys <- either broken pure (movedKeys before.size made.table)
-      writePieces path file before.size made.pieces
-      writePieces keysPath keysFile before.keysSize [keys]
-      sums <- foldM addBytes before.sums made.pieces
+      writeBytes path file before.size made.blocks
+      writeBytes keysPath keysFile before.keysSize keys
+      sums <- addBytes before.sums made.blocks
+      freeNow made.blocks
       keysSums <- addBytes before.keysSums keys
       pure $!
         Written
@@ -193,13 +205,27 @@ writeRunParts path keysPath keySize tasks memory parts = do
 
     broken why = ioError (userError ("Sediment: a run: " <> why))
 
--- | Writes strings one after the other from a place of a file, and has the
--- system start to write them to the drive.
-writePieces :: FilePath -> Fd -> Int -> [ByteString] -> IO ()
-writePieces path file start pieces = do
-  foldM_ one start pieces
-  startToDrive file start (sum (map BS.length pieces))
+-- | These strings one after the other, in memory of the C heap: 'freeNow'
+-- frees it, or the garbage collector when that is never called.
+outsideHeap :: [ByteString] -> IO ByteString
+outsideHeap pieces = do
+  memory <- mallocBytes (max 1 size) >>= newForeignPtr finalizerFree
+  withForeignPtr memory $ \to -> foldM_ (one to) 0 pieces
+  pure (BI.BS memory size)
   where
-    one at piece = do
-      unsafeUseAsCStringLen piece $ \(from, count) -> writeAt path file at (castPtr from) count
+    size = sum (map BS.length pieces)
+    one to at piece = do
+      unsafeUseAsCStringLen piece $ \(from, count) -> copyBytes (to `plusPtr` at) (castPtr from) count
       pure (at + BS.length piece)
+
+-- | Frees the memory of a string of 'outsideHeap', which nothing may read
+-- any more.
+freeNow :: ByteString -> IO ()
+freeNow (BI.BS memory _) = finalizeForeignPtr memory
+
+-- | Writes a string at a place of a file, and has the system start to write
+-- it to the drive.
+writeBytes :: FilePath -> Fd -> Int -> ByteString -> IO ()
+writeBytes path file at bytes = do
+  unsafeUseAsCStringLen bytes $ \(from, count) -> writeAt path file at (castPtr from) count
+  startToDrive file at (BS.length bytes)
