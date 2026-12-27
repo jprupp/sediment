@@ -149,3 +149,8 @@ and this project adheres to the
   is one that is gone.
 - `Sediment.Key`: a key compared with the keys inside a string of records, eight
   bytes at a time and without a slice for each.
+
+### Removed
+
+- `stack.yaml` and `flake.nix`: those of [jprupp/haskoin](https://github.com/jprupp/haskoin)
+  build the package.
