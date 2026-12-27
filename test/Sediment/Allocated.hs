@@ -35,7 +35,7 @@ counted arguments call = do
 -- | A bound that only the optimiser can keep. In a build without
 -- optimisation, as @haskell-dev test@ makes, each number is an object on
 -- the heap and the test is pending. @haskell-dev test --release@ and
--- Stack, which CI uses, build with optimisation.
+-- Stack build with optimisation.
 whenOptimised :: Expectation -> Expectation
 whenOptimised expectation
   | optimised = expectation
