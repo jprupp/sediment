@@ -122,6 +122,7 @@ test-suite spec
       Sediment.Hex
       Sediment.JoinTiersSpec
       Sediment.KeySpec
+      Sediment.LockSpec
       Sediment.Manifest.TypedSpec
       Sediment.ManifestSpec
       Sediment.ManyBlocksSpec

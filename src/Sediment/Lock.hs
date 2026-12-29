@@ -12,7 +12,7 @@
 -- ("Sediment.Names"): @flock@, exclusive, not waiting. The handle
 -- (module Sediment) and the first build ("Sediment.Build") take it, so that
 -- a build and a writer never share a folder. The system lets it go when
--- the descriptor is closed, also when the process dies.
+-- the process dies.
 --
 -- The folder must be on a file system of the computer itself. A network
 -- file system may not hold the lock against another computer, nor rename
@@ -25,7 +25,7 @@ module Sediment.Lock
   )
 where
 
-import Control.Exception (IOException, mask_, try)
+import Control.Exception (IOException, finally, mask_, throwIO, try)
 import Data.Bits ((.|.))
 import Foreign.C.Error (Errno, eAGAIN, eINTR, eWOULDBLOCK, errnoToIOError, getErrno)
 import Foreign.C.Types (CInt (..))
@@ -51,7 +51,7 @@ takeLock path =
     try @IOException (openFd path ReadWrite defaultFileFlags {creat = Just 0o644, cloexec = True}) >>= \case
       Left e -> pure (Left (LockFailed path (ioeGetErrorString e)))
       Right fd ->
-        flockNow fd >>= \case
+        flock fd (lockExclusive .|. lockNonBlocking) >>= \case
           Nothing -> pure (Right fd)
           Just errno -> do
             closeFd fd
@@ -60,21 +60,27 @@ takeLock path =
                 then LockHeld path
                 else LockFailed path (ioeGetErrorString (errnoToIOError "flock" errno Nothing (Just path)))
 
--- | Lets the lock go: closes its descriptor.
+-- | Lets the lock go, and closes its descriptor. To close it is not enough: a
+-- program that another thread starts just now has a copy of the descriptor
+-- until it runs, and the lock would last as long as the copy.
 releaseLock :: Fd -> IO ()
-releaseLock = closeFd
+releaseLock fd = unlock `finally` closeFd fd
+  where
+    unlock = flock fd lockUnlock >>= mapM_ (\errno -> throwIO (errnoToIOError "flock" errno Nothing Nothing))
 
--- | @flock(LOCK_EX | LOCK_NB)@ on a descriptor: 'Nothing' once it holds,
--- or the error of the system. A signal during the call makes it again.
-flockNow :: Fd -> IO (Maybe Errno)
-flockNow fd@(Fd raw) = do
-  result <- c_flock raw (lockExclusive .|. lockNonBlocking)
+-- | @flock@ on a descriptor: 'Nothing' once it is done, or the error of the
+-- system. A signal during the call makes it again.
+flock :: Fd -> CInt -> IO (Maybe Errno)
+flock fd@(Fd raw) operation = do
+  result <- c_flock raw operation
   if result == 0
     then pure Nothing
-    else getErrno >>= \errno -> if errno == eINTR then flockNow fd else pure (Just errno)
+    else getErrno >>= \errno -> if errno == eINTR then flock fd operation else pure (Just errno)
 
 foreign import capi unsafe "sys/file.h flock" c_flock :: CInt -> CInt -> IO CInt
 
 foreign import capi "sys/file.h value LOCK_EX" lockExclusive :: CInt
 
 foreign import capi "sys/file.h value LOCK_NB" lockNonBlocking :: CInt
+
+foreign import capi "sys/file.h value LOCK_UN" lockUnlock :: CInt

@@ -37,6 +37,9 @@ and this project adheres to the
 
 ### Fixed
 
+- A folder that was closed can be opened again at once, also while another thread
+  of the process starts a program (`Sediment.Lock.releaseLock`). That program had a
+  copy of the lock until it ran, and the folder was refused with `LockHeld`.
 - `Sediment.Checksum.addBytes` copies the bytes that it keeps before it returns.
   It copied them at its next use, so memory freed or changed in between gave a
   wrong checksum. No caller before the index of several tasks did that.
