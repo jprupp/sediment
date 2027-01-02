@@ -9,7 +9,7 @@
 module Sediment.RunPartsSpec (spec) where
 
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (ErrorCall (..), finally, throwIO)
+import Control.Exception (ErrorCall (..), bracket_, throwIO)
 import Control.Monad (forM_)
 import Data.Bits (shiftR)
 import Data.ByteString (ByteString)
@@ -76,7 +76,7 @@ spec = do
     begun <- newEmptyMVar
     never <- newEmptyMVar
     let count n = atomicModifyIORef' running (\now -> (now + n, ()))
-        counted work = (count 1 >> work) `finally` count (-1)
+        counted work = bracket_ (count 1) (count (-1)) work
         -- The first waits for ever, so the last cannot write; the second
         -- fails once the first runs
         waits = RunPart {memory = 1, records = \_ -> counted (putMVar begun () >> takeMVar never)}

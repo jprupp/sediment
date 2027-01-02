@@ -81,14 +81,14 @@ tests:
       - -rtsopts
       - -with-rtsopts=-N
     dependencies:
-      - async
-      - containers
-      - directory
-      - filepath
+      - async >= 2.2 && < 2.3
+      - containers >= 0.6 && < 0.9
+      - directory >= 1.3 && < 1.4
+      - filepath >= 1.4 && < 1.6
       - sediment
       - hspec >= 2.7 && < 2.12
       - QuickCheck >= 2.13 && < 2.20
-      - stm
+      - stm >= 2.5 && < 2.6
       - text >= 2.0 && < 2.2
-      - unix
-      - vector
+      - unix >= 2.7 && < 2.9
+      - vector >= 0.13 && < 0.14

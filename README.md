@@ -197,6 +197,11 @@ example folder = do
 All of it is plain `IO`; a failure is a value (`Either`) or an exception that
 says which file and why.
 
+## Install
+
+Add `sediment` to your dependencies, or `sediment-0.1.0` to `extra-deps` in
+`stack.yaml` if your Stack snapshot lacks it.
+
 ## Building
 
 Follow the [Haskoin development guide](https://github.com/jprupp/haskoin/blob/master/DEVELOPMENT.md).

@@ -339,9 +339,9 @@ open folder schema options = case checkSchema schema options of
           Left (Lock.LockHeld path) -> pure (Left (LockHeld path))
           Left (Lock.LockFailed path why) -> pure (Left (LockFailed path why))
           Right fd -> do
-            result <- openLocked restore folder schema options fd `onException` closeFd fd
+            result <- openLocked restore folder schema options fd `onException` Lock.releaseLock fd
             case result of
-              Left failure -> closeFd fd >> pure (Left failure)
+              Left failure -> Lock.releaseLock fd >> pure (Left failure)
               Right sediment -> pure (Right sediment)
 
 -- | The rest of 'open', under its lock and its mask: the work on the
@@ -399,7 +399,7 @@ close sediment = mask_ . withMVar sediment.upkeep $ \() -> do
             Just now -> do
               writeTVar sediment.published Nothing
               dropReader now.opened
-        pure (writer {closed = True}, mapM_ closeOpened shut `finally` closeFd sediment.lock)
+        pure (writer {closed = True}, mapM_ closeOpened shut `finally` Lock.releaseLock sediment.lock)
   lets
 
 -- | The settled step: the newest step in the files.
